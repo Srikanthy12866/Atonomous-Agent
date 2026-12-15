@@ -1,0 +1,13 @@
+{
+  "name": "AI Ticket Agent (Java 17 + Maven + Docker)",
+  "image": "mcr.microsoft.com/devcontainers/java:17",
+  "features": {
+    "ghcr.io/devcontainers/features/java:1": {
+      "version": "17",
+      "installMaven": "true"
+    },
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {}
+  },
+  "forwardPorts": [8084],
+  "postCreateCommand": "mvn -B dependency:go-offline"
+}
