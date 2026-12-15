@@ -49,7 +49,7 @@ public class TicketCreatedKafkaConsumer {
                     null, "kafka-" + ticketCode, "kafka-consumer",
                     List.of(), List.of(), Map.of()
             );
-            orchestrator.startRun(ticketId, req, "kafka-consumer");
+            orchestrator.startRun(ticketId, req, "kafka-consumer", null);
         } catch (Exception ex) {
             log.warn("Kafka ticket-created AI triage skipped: {}", ex.getMessage());
         }
