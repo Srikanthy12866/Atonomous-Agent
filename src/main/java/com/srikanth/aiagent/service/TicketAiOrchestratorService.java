@@ -8,6 +8,8 @@ import com.srikanth.aiagent.dto.AiStructuredOutput;
 import com.srikanth.aiagent.dto.AnalyzeTicketRequest;
 import com.srikanth.aiagent.entity.*;
 import com.srikanth.aiagent.repository.*;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.scheduling.annotation.Async;
@@ -27,6 +29,7 @@ import java.util.concurrent.CompletableFuture;
 @Service
 public class TicketAiOrchestratorService {
 
+    private static final Logger log = LoggerFactory.getLogger(TicketAiOrchestratorService.class);
     private static final Set<String> ACTIVE_STATUSES = Set.of("PENDING", "ANALYZING", "CODE_GENERATED", "TESTING");
 
     private final TicketAiRunRepository runRepository;
@@ -197,8 +200,17 @@ public class TicketAiOrchestratorService {
         run = runRepository.save(run);
 
         AiProvider provider = resolveProvider();
-        recordEvent(run.getId(), "AI_STARTED", "AI triage started using provider=" + provider.providerName(), null);
+        log.info("[AI-AGENT] Run #{} (ticket={}) started with provider={} model={}",
+                run.getId(), req.ticketCode(), provider.providerName(), provider.modelName());
+        recordEvent(run.getId(), "AI_STARTED", "AI triage started using provider=" + provider.providerName()
+                + " model=" + provider.modelName(), null);
         kafkaPublisher.publish("started", ticketId, run.getId(), run.getStatus(), null);
+
+        recordEvent(run.getId(), "TICKET_CONTEXT_LOADED",
+                canonical != null
+                        ? "Loaded canonical ticket from go-seek-backend (" + effectiveSource + ", priority=" + effectivePriority + ")"
+                        : "Using submitted ticket payload (" + effectiveSource + ", priority=" + effectivePriority + ")",
+                null);
 
         boolean injectionDetected = sanitizer.containsPromptInjection(effectiveTitle)
                 || sanitizer.containsPromptInjection(effectiveDescription)
@@ -222,6 +234,10 @@ public class TicketAiOrchestratorService {
                         .map(e -> Map.of("file", targetRepo + "/" + e.getKey(), "snippet", e.getValue()))
                         .toList();
             }
+            recordEvent(run.getId(), "REPO_CONTEXT_SCANNED",
+                    "Scanned target repository '" + targetRepo + "'; attached "
+                            + (effectiveRunbookHints == null ? 0 : effectiveRunbookHints.size()) + " file snippet(s).",
+                    null);
         }
 
         AnalyzeTicketRequest sanitizedRequest = new AnalyzeTicketRequest(
@@ -242,7 +258,11 @@ public class TicketAiOrchestratorService {
         Path repoRoot = null;
         Path activeWorktreeDir = null;
         try {
+            log.info("[AI-AGENT] Run #{} calling {} ({})", run.getId(), provider.providerName(), provider.modelName());
+            recordEvent(run.getId(), "AI_MODEL_INVOKED",
+                    "Requesting diagnosis and code patch from " + provider.providerName() + " (" + provider.modelName() + ")", null);
             AiStructuredOutput output = provider.analyze(sanitizedRequest);
+            run.setModelName(provider.modelName());
             validator.validate(output);
 
             run.setCategory(output.category());
@@ -263,14 +283,24 @@ public class TicketAiOrchestratorService {
 
             if (output.patchProposal() != null && output.patchProposal().unifiedDiff() != null
                     && !output.patchProposal().unifiedDiff().isBlank()) {
+                recordEvent(run.getId(), "AI_PATCH_PROPOSED",
+                        "Generating patch on isolated branch for repository "
+                                + (output.patchProposal().repository() != null ? output.patchProposal().repository() : targetRepo),
+                        null);
                 var wt = applyProposedPatch(run, output.patchProposal(), targetRepo);
                 repoRoot = wt.repoRoot();
                 activeWorktreeDir = wt.worktreeDir();
+            } else {
+                recordEvent(run.getId(), "AI_NO_PATCH_NEEDED",
+                        "Provider returned diagnosis/recommendations without code diff.", null);
             }
 
             if (output.testPlan() != null && !output.testPlan().isEmpty()) {
                 run.setStatus("TESTING");
                 runRepository.save(run);
+                log.info("[AI-AGENT] Run #{} executing {} allowlisted test(s)", run.getId(), output.testPlan().size());
+                recordEvent(run.getId(), "AI_TESTING_STARTED",
+                        "Running " + output.testPlan().size() + " allowlisted test-plan check(s)...", null);
                 Path testTarget = activeWorktreeDir != null
                         ? activeWorktreeDir
                         : repoContextService.resolveRepoRoot(run.getRepositoryName() != null ? run.getRepositoryName() : targetRepo);
