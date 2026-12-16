@@ -156,4 +156,50 @@ class AiSafetyAndValidationTest {
                 "TCK-102", "Go-Seek", "Title", "Desc", "LOW", null, List.of(), List.of(), Map.of());
         assertThrows(IllegalStateException.class, () -> unconfigured.analyze(req));
     }
+
+    @Test
+    void geminiProviderRetries503AndFailsOverToHealthyModel() throws Exception {
+        var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress(0), 0);
+        try {
+            server.createContext("/v1beta/models/gemini-3.5-flash-lite:generateContent", exchange -> {
+                byte[] resp = "{\"error\":{\"code\":503,\"message\":\"Model overloaded\"}}".getBytes();
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(503, resp.length);
+                exchange.getResponseBody().write(resp);
+                exchange.close();
+            });
+            server.createContext("/v1beta/models", exchange -> {
+                byte[] resp = ("{\"models\":[{\"name\":\"models/gemini-2.0-flash\","
+                        + "\"supportedGenerationMethods\":[\"generateContent\"]}]}").getBytes();
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, resp.length);
+                exchange.getResponseBody().write(resp);
+                exchange.close();
+            });
+            server.createContext("/v1beta/models/gemini-2.0-flash:generateContent", exchange -> {
+                String inner = "{\\\"category\\\":\\\"FRONTEND_UI\\\",\\\"severity\\\":\\\"LOW\\\","
+                        + "\\\"summary\\\":\\\"Fixed UI\\\",\\\"diagnosis\\\":\\\"Root cause identified\\\","
+                        + "\\\"missingInformation\\\":[],\\\"recommendedActions\\\":[\\\"Deploy\\\"],"
+                        + "\\\"testPlan\\\":[],\\\"riskLevel\\\":\\\"LOW\\\",\\\"confidenceScore\\\":0.95,"
+                        + "\\\"requiresHumanApproval\\\":true}";
+                byte[] resp = ("{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"" + inner + "\"}]}}]}").getBytes();
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, resp.length);
+                exchange.getResponseBody().write(resp);
+                exchange.close();
+            });
+            server.start();
+            int port = server.getAddress().getPort();
+
+            GeminiAiProvider provider = new GeminiAiProvider(
+                    "test-api-key", "http://127.0.0.1:" + port + "/v1beta", "gemini-3.5-flash-lite", 5000, new ObjectMapper());
+            AnalyzeTicketRequest req = new AnalyzeTicketRequest(
+                    "TCK-503", "Srikanthy", "UI fix", "Desc", "LOW", null, List.of(), List.of(), Map.of());
+            var out = provider.analyze(req);
+            assertEquals("FRONTEND_UI", out.category());
+            assertEquals("gemini-2.0-flash", provider.modelName());
+        } finally {
+            server.stop(0);
+        }
+    }
 }

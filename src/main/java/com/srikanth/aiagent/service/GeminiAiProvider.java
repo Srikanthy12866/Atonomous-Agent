@@ -10,6 +10,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientResponseException;
 
@@ -39,7 +40,7 @@ public class GeminiAiProvider implements AiProvider {
             @Value("${app.ai.api-key:}") String apiKey,
             @Value("${app.ai.base-url:https://generativelanguage.googleapis.com/v1beta}") String baseUrl,
             @Value("${app.ai.model:gemini-3.5-flash-lite}") String modelName,
-            @Value("${app.ai.timeout-ms:40000}") int timeoutMs,
+            @Value("${app.ai.timeout-ms:60000}") int timeoutMs,
             ObjectMapper objectMapper) {
         this.apiKey = apiKey;
         this.configuredModelName = modelName;
@@ -176,32 +177,97 @@ public class GeminiAiProvider implements AiProvider {
         }
     }
 
+    private static boolean isRetryableOrFailoverStatus(int status) {
+        return status == 404 || status == 429 || status == 500 || status == 502 || status == 503 || status == 504;
+    }
+
+    private static boolean isTransientOverloadStatus(int status) {
+        return status == 429 || status == 500 || status == 502 || status == 503 || status == 504;
+    }
+
     private String callGenerateContentWithFallback(Map<String, Object> body) {
         String candidateModel = modelName();
+        RuntimeException lastError;
         try {
-            return invokeGenerateContent(candidateModel, body);
+            return invokeWithBackoff(candidateModel, body, 3);
         } catch (RestClientResponseException ex) {
-            if (ex.getStatusCode().value() != 404) {
+            if (!isRetryableOrFailoverStatus(ex.getStatusCode().value())) {
                 throw ex;
             }
-            log.warn("Configured Gemini model '{}' returned 404; discovering latest available model via /models", candidateModel);
-            List<String> availableModels = discoverAvailableModels();
-            for (String discovered : availableModels) {
-                if (discovered.equals(candidateModel)) {
-                    continue;
-                }
-                try {
-                    String response = invokeGenerateContent(discovered, body);
-                    activeModelName.set(discovered);
-                    log.info("Switched active Gemini model to latest available '{}'", discovered);
-                    return response;
-                } catch (RestClientResponseException retryEx) {
-                    if (retryEx.getStatusCode().value() != 404) {
-                        throw retryEx;
-                    }
-                }
+            lastError = ex;
+            log.warn("Gemini model '{}' returned HTTP {} after retries; failing over across available Gemini models",
+                    candidateModel, ex.getStatusCode().value());
+        } catch (ResourceAccessException ex) {
+            lastError = ex;
+            log.warn("Gemini model '{}' timed out / network error ({}); failing over across available Gemini models",
+                    candidateModel, ex.getMessage());
+        }
+
+        List<String> availableModels = discoverAvailableModels();
+        int triedFallbacks = 0;
+        for (String discovered : availableModels) {
+            if (discovered.equals(candidateModel)) {
+                continue;
             }
-            throw ex;
+            if (triedFallbacks >= 5) {
+                break;
+            }
+            triedFallbacks++;
+            try {
+                String response = invokeWithBackoff(discovered, body, 2);
+                activeModelName.set(discovered);
+                log.info("Switched active Gemini model to healthy model '{}'", discovered);
+                return response;
+            } catch (RestClientResponseException retryEx) {
+                lastError = retryEx;
+                if (!isRetryableOrFailoverStatus(retryEx.getStatusCode().value())) {
+                    throw retryEx;
+                }
+                log.warn("Fallback Gemini model '{}' also returned HTTP {}; trying next model",
+                        discovered, retryEx.getStatusCode().value());
+            } catch (ResourceAccessException retryIoEx) {
+                lastError = retryIoEx;
+                log.warn("Fallback Gemini model '{}' timed out; trying next model", discovered);
+            }
+        }
+        throw lastError;
+    }
+
+    private String invokeWithBackoff(String targetModel, Map<String, Object> body, int maxAttempts) {
+        long[] backoffsMs = {1500L, 3500L, 6000L};
+        RuntimeException last = null;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            try {
+                return invokeGenerateContent(targetModel, body);
+            } catch (RestClientResponseException ex) {
+                last = ex;
+                int code = ex.getStatusCode().value();
+                if (!isTransientOverloadStatus(code) || attempt == maxAttempts) {
+                    throw ex;
+                }
+                long sleepMs = backoffsMs[Math.min(attempt - 1, backoffsMs.length - 1)];
+                log.warn("Gemini '{}' returned transient HTTP {} (attempt {}/{}); retrying in {}ms...",
+                        targetModel, code, attempt, maxAttempts, sleepMs);
+                sleepQuietly(sleepMs);
+            } catch (ResourceAccessException ex) {
+                last = ex;
+                if (attempt == maxAttempts) {
+                    throw ex;
+                }
+                long sleepMs = backoffsMs[Math.min(attempt - 1, backoffsMs.length - 1)];
+                log.warn("Gemini '{}' transient I/O timeout (attempt {}/{}); retrying in {}ms...",
+                        targetModel, attempt, maxAttempts, sleepMs);
+                sleepQuietly(sleepMs);
+            }
+        }
+        throw last != null ? last : new IllegalStateException("Gemini invocation failed");
+    }
+
+    private static void sleepQuietly(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -232,10 +298,14 @@ public class GeminiAiProvider implements AiProvider {
                     if (!lower.startsWith("gemini-")
                             || lower.contains("embedding")
                             || lower.contains("imagen")
+                            || lower.contains("image")
                             || lower.contains("veo")
                             || lower.contains("tts")
                             || lower.contains("aqa")
                             || lower.contains("audio")
+                            || lower.contains("live")
+                            || lower.contains("computer-use")
+                            || lower.contains("deep-research")
                             || lower.contains("robotics")) {
                         continue;
                     }
@@ -254,9 +324,10 @@ public class GeminiAiProvider implements AiProvider {
         } catch (Exception ex) {
             log.warn("Failed to list Gemini models: {}", ex.getMessage());
         }
-        // Prefer newest Gemini flash/pro models first
+        // Prefer stable flash/pro text-code models first, avoiding experimental models until last
         candidates.sort(Comparator
-                .comparing((String s) -> !s.contains("flash"))
+                .comparing((String s) -> s.contains("exp") || s.contains("preview"))
+                .thenComparing((String s) -> !s.contains("flash"))
                 .thenComparing(Comparator.reverseOrder()));
         return candidates;
     }
