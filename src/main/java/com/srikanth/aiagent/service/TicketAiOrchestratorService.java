@@ -263,7 +263,7 @@ public class TicketAiOrchestratorService {
 
             if (output.patchProposal() != null && output.patchProposal().unifiedDiff() != null
                     && !output.patchProposal().unifiedDiff().isBlank()) {
-                var wt = applyProposedPatch(run, output.patchProposal());
+                var wt = applyProposedPatch(run, output.patchProposal(), targetRepo);
                 repoRoot = wt.repoRoot();
                 activeWorktreeDir = wt.worktreeDir();
             }
@@ -320,12 +320,16 @@ public class TicketAiOrchestratorService {
 
     private GitWorkspaceService.WorktreeApplyResult applyProposedPatch(
             TicketAiRun run,
-            AiStructuredOutput.PatchProposal proposal) {
+            AiStructuredOutput.PatchProposal proposal,
+            String fallbackRepo) {
+        String effectiveRepo = (proposal.repository() != null && !proposal.repository().isBlank())
+                ? proposal.repository().trim()
+                : fallbackRepo;
         String branch = (proposal.branchName() != null && !proposal.branchName().isBlank())
                 ? proposal.branchName().trim()
                 : ("ai/fix-" + (run.getTicketCode() != null ? run.getTicketCode().toLowerCase() : run.getTicketId()));
 
-        Path repoRoot = repoContextService.resolveRepoRoot(proposal.repository());
+        Path repoRoot = repoContextService.resolveRepoRoot(effectiveRepo);
         var wtResult = gitWorkspaceService.applyPatchInIsolatedWorktree(
                 repoRoot,
                 branch,
@@ -335,7 +339,7 @@ public class TicketAiOrchestratorService {
         );
 
         var prResult = pullRequestAdapter.createOrRecordLocalArtifact(
-                proposal.repository(),
+                effectiveRepo,
                 branch,
                 "[AI] " + (run.getTicketCode() != null ? run.getTicketCode() : "Ticket #" + run.getTicketId()) + ": " + run.getSummary(),
                 run.getDiagnosis(),
@@ -344,7 +348,7 @@ public class TicketAiOrchestratorService {
 
         TicketAiPatch savedPatch = patchProposalService.recordPatchProposal(
                 run.getId(),
-                proposal.repository(),
+                effectiveRepo,
                 branch,
                 wtResult.baseCommitSha(),
                 wtResult.commitSha(),
@@ -354,7 +358,7 @@ public class TicketAiOrchestratorService {
                 prResult.pullRequestUrl()
         );
 
-        run.setRepositoryName(proposal.repository());
+        run.setRepositoryName(effectiveRepo);
         run.setBranchName(branch);
         run.setCommitSha(wtResult.commitSha());
         run.setStatus("CODE_GENERATED");

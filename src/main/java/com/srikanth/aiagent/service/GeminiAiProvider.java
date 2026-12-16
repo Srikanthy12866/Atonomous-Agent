@@ -11,6 +11,7 @@ import org.springframework.http.MediaType;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientResponseException;
 
 import java.util.List;
 import java.util.Map;
@@ -34,7 +35,7 @@ public class GeminiAiProvider implements AiProvider {
             @Value("${app.ai.api-key:}") String apiKey,
             @Value("${app.ai.base-url:https://generativelanguage.googleapis.com/v1beta}") String baseUrl,
             @Value("${app.ai.model:gemini-2.5-flash}") String modelName,
-            @Value("${app.ai.timeout-ms:15000}") int timeoutMs,
+            @Value("${app.ai.timeout-ms:40000}") int timeoutMs,
             ObjectMapper objectMapper) {
         this.apiKey = apiKey;
         this.modelName = modelName;
@@ -111,10 +112,31 @@ public class GeminiAiProvider implements AiProvider {
             JsonNode root = objectMapper.readTree(raw);
             String content = root.path("candidates").path(0).path("content").path("parts").path(0).path("text").asText();
             String cleaned = stripCodeFences(content);
-            return objectMapper.readValue(cleaned, AiStructuredOutput.class);
+            AiStructuredOutput parsed = objectMapper.readValue(cleaned, AiStructuredOutput.class);
+            boolean mustApprove = parsed.requiresHumanApproval() || !"LOW".equalsIgnoreCase(parsed.riskLevel());
+            String normalizedRisk = parsed.riskLevel() != null ? parsed.riskLevel().trim().toUpperCase() : "MEDIUM";
+            if ("CRITICAL".equals(normalizedRisk)) {
+                normalizedRisk = "HIGH";
+            }
+            return new AiStructuredOutput(
+                    parsed.category() != null ? parsed.category().trim().toUpperCase() : "OTHER",
+                    parsed.severity() != null ? parsed.severity().trim().toUpperCase() : "MEDIUM",
+                    parsed.summary(),
+                    parsed.diagnosis(),
+                    parsed.missingInformation(),
+                    parsed.recommendedActions(),
+                    parsed.testPlan(),
+                    normalizedRisk,
+                    parsed.confidenceScore(),
+                    mustApprove,
+                    parsed.patchProposal()
+            );
+        } catch (RestClientResponseException ex) {
+            log.warn("Gemini API HTTP error {}: {}", ex.getStatusCode().value(), ex.getResponseBodyAsString());
+            throw new IllegalStateException("Gemini API HTTP " + ex.getStatusCode().value() + ": " + ex.getStatusText(), ex);
         } catch (Exception ex) {
             log.warn("Gemini API call failed: {}", ex.getMessage());
-            throw new IllegalStateException("Gemini API failed to return valid structured output", ex);
+            throw new IllegalStateException("Gemini API failed (" + ex.getClass().getSimpleName() + "): " + ex.getMessage(), ex);
         }
     }
 
