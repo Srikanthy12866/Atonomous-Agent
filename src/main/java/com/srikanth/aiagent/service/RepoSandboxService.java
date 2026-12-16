@@ -105,8 +105,14 @@ public class RepoSandboxService {
             String url = cloneBaseUrl + "/" + githubOwner + "/" + repo + ".git";
             progress.accept("Cloning " + githubOwner + "/" + repo + " ...");
             CommandRunner.Result res = commandRunner.run(root,
-                    List.of("git", "clone", "--depth", "1", "--no-tags", "--quiet", url, dir.toString()),
+                    List.of("git", "clone", "--depth", "1", "--branch", "main", "--single-branch", "--no-tags", "--quiet", url, dir.toString()),
                     gitTimeoutMs, authEnv());
+            if (!res.ok() && !res.timedOut()) {
+                deleteDirectoryQuietly(dir);
+                res = commandRunner.run(root,
+                        List.of("git", "clone", "--depth", "1", "--no-tags", "--quiet", url, dir.toString()),
+                        gitTimeoutMs, authEnv());
+            }
             if (!res.ok()) {
                 String reason = res.timedOut() ? "timed out" : redact(firstLine(res.stderr()));
                 failures.add(repo + ": " + reason);
@@ -125,7 +131,14 @@ public class RepoSandboxService {
         if (session == null || session.root() == null || !Files.exists(session.root())) {
             return;
         }
-        try (var walk = Files.walk(session.root())) {
+        deleteDirectoryQuietly(session.root());
+    }
+
+    private void deleteDirectoryQuietly(Path target) {
+        if (target == null || !Files.exists(target)) {
+            return;
+        }
+        try (var walk = Files.walk(target)) {
             walk.sorted(Comparator.reverseOrder()).forEach(p -> {
                 try {
                     Files.deleteIfExists(p);
@@ -134,7 +147,7 @@ public class RepoSandboxService {
                 }
             });
         } catch (IOException ex) {
-            log.warn("Sandbox cleanup incomplete for run {}: {}", session.runId(), ex.getMessage());
+            log.warn("Sandbox directory cleanup incomplete for {}: {}", target, ex.getMessage());
         }
     }
 

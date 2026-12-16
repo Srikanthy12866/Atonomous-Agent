@@ -202,4 +202,99 @@ class AiSafetyAndValidationTest {
             server.stop(0);
         }
     }
+
+    @Test
+    void geminiProviderHandlesApplicationOctetStreamAndRetriesTruncatedStream() throws Exception {
+        var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress(0), 0);
+        var attempts = new java.util.concurrent.atomic.AtomicInteger(0);
+        try {
+            server.createContext("/v1beta/models/gemini-3.5-flash-lite:generateContent", exchange -> {
+                int n = attempts.incrementAndGet();
+                exchange.getResponseHeaders().add("Content-Type", "application/octet-stream");
+                if (n == 1) {
+                    byte[] truncated = "{\"candidates\":".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    exchange.sendResponseHeaders(200, truncated.length);
+                    exchange.getResponseBody().write(truncated);
+                    exchange.close();
+                    return;
+                }
+                String inner = "{\\\"needsClarification\\\":false,\\\"questions\\\":[],"
+                        + "\\\"category\\\":\\\"FRONTEND_UI\\\",\\\"severity\\\":\\\"LOW\\\","
+                        + "\\\"riskLevel\\\":\\\"LOW\\\",\\\"confidenceScore\\\":0.93,"
+                        + "\\\"summary\\\":\\\"Fix portfolio UI\\\",\\\"diagnosis\\\":\\\"Parsed octet-stream\\\","
+                        + "\\\"targetRepositories\\\":[\\\"srikanthy\\\"],\\\"searchKeywords\\\":[\\\"portfolio\\\"]}";
+                byte[] validJsonBytes = ("{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"" + inner + "\"}]}}]}")
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, validJsonBytes.length);
+                exchange.getResponseBody().write(validJsonBytes);
+                exchange.close();
+            });
+            server.start();
+            int port = server.getAddress().getPort();
+
+            GeminiAiProvider provider = new GeminiAiProvider(
+                    "test-api-key", "http://127.0.0.1:" + port + "/v1beta", "gemini-3.5-flash-lite", 5000, new ObjectMapper());
+            var result = provider.generateStructuredJson(
+                    "system", "{\"ticket\":\"TCK-717591\"}", AgentCodePlannerService.ClarificationCheck.class);
+            assertNotNull(result);
+            assertEquals("FRONTEND_UI", result.category());
+            assertEquals(2, attempts.get());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void repoSandboxClonesMainBranchEvenWhenOriginHeadPointsToGhPages() throws Exception {
+        CommandRunner runner = new CommandRunner();
+        Path tempRoot = java.nio.file.Files.createTempDirectory("ghpages-head-test-");
+        RepoSandboxService.SandboxSession session = null;
+        RepoSandboxService sandboxService = new RepoSandboxService(
+                runner,
+                new PatchProposalService(Mockito.mock(TicketAiPatchRepository.class), new ObjectMapper()),
+                "",
+                "Srikanthy12866",
+                tempRoot.toUri().toString(),
+                "srikanthy",
+                "",
+                30_000L
+        );
+        try {
+            Path bare = tempRoot.resolve("Srikanthy12866").resolve("srikanthy.git");
+            java.nio.file.Files.createDirectories(bare);
+            assertTrue(runner.run(bare, List.of("git", "init", "--bare", "--initial-branch=main"), 15_000, Map.of()).ok());
+
+            Path work = tempRoot.resolve("work");
+            java.nio.file.Files.createDirectories(work.resolve("src"));
+            java.nio.file.Files.writeString(work.resolve("src/App.jsx"), "export default function App() { return <main/>; }\n");
+            assertTrue(runner.run(work, List.of("git", "init", "--initial-branch=main"), 15_000, Map.of()).ok());
+            assertTrue(runner.run(work, List.of("git", "add", "-A"), 15_000, Map.of()).ok());
+            assertTrue(runner.run(work, List.of("git", "-c", "user.name=T", "-c", "user.email=t@l", "commit", "-m", "main src"), 15_000, Map.of()).ok());
+            assertTrue(runner.run(work, List.of("git", "remote", "add", "origin", bare.toUri().toString()), 15_000, Map.of()).ok());
+            assertTrue(runner.run(work, List.of("git", "push", "-u", "origin", "main"), 15_000, Map.of()).ok());
+
+            // Create gh-pages branch without src/ and make bare repo HEAD point to gh-pages
+            assertTrue(runner.run(work, List.of("git", "checkout", "--orphan", "gh-pages"), 15_000, Map.of()).ok());
+            assertTrue(runner.run(work, List.of("git", "rm", "-rf", "."), 15_000, Map.of()).ok());
+            java.nio.file.Files.writeString(work.resolve("index.html"), "<html>built bundle</html>");
+            assertTrue(runner.run(work, List.of("git", "add", "index.html"), 15_000, Map.of()).ok());
+            assertTrue(runner.run(work, List.of("git", "-c", "user.name=T", "-c", "user.email=t@l", "commit", "-m", "gh-pages dist"), 15_000, Map.of()).ok());
+            assertTrue(runner.run(work, List.of("git", "push", "-u", "origin", "gh-pages"), 15_000, Map.of()).ok());
+            assertTrue(runner.run(bare, List.of("git", "symbolic-ref", "HEAD", "refs/heads/gh-pages"), 15_000, Map.of()).ok());
+
+            session = sandboxService.cloneAll(777L, msg -> {});
+            var ws = session.repos().get("srikanthy");
+            assertNotNull(ws);
+            assertEquals("main", ws.defaultBranch());
+            List<String> files = sandboxService.listSourceFiles(ws);
+            assertTrue(files.contains("src/App.jsx"), "Expected src/App.jsx on main branch, got: " + files);
+        } finally {
+            sandboxService.cleanup(session);
+            try (var walk = java.nio.file.Files.walk(tempRoot)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { java.nio.file.Files.deleteIfExists(p); } catch (java.io.IOException ignored) {}
+                });
+            }
+        }
+    }
 }

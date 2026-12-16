@@ -378,7 +378,7 @@ public class TicketAiOrchestratorService {
                     check.searchKeywords());
 
             List<RepoSandboxService.FileContext> fileContexts = loadCandidateFiles(
-                    sandbox, fileTrees, selected, check.targetRepositories(), appSource, keywords, 14_000);
+                    sandbox, fileTrees, selected, check.targetRepositories(), appSource, keywords, 10_000);
 
             recordEvent(run.getId(), "CODEBASE_INSPECTED",
                     "Inspected " + fileContexts.size() + " relevant source file(s) across "
@@ -1263,25 +1263,52 @@ public class TicketAiOrchestratorService {
                 var fc = repoSandboxService.readFile(ws, sf.path().trim(), maxCharsPerFile, keywords);
                 if (fc != null) {
                     loaded.add(fc);
-                    if (loaded.size() >= 10) return loaded;
+                    if (loaded.size() >= 8) return loaded;
                 }
             }
         }
 
-        // Supplement with keyword-ranked files in priority repositories
-        Set<String> priorityRepos = new LinkedHashSet<>();
-        if (targetRepos != null) priorityRepos.addAll(targetRepos);
-        priorityRepos.add(repoContextService.inferRepositoryFromSource(appSource));
-        priorityRepos.addAll(sandbox.repos().keySet());
+        // Supplement with keyword-ranked files from target/inferred repositories first
+        Set<String> primaryRepos = new LinkedHashSet<>();
+        String inferredRepo = repoContextService.inferRepositoryFromSource(appSource);
+        if (inferredRepo != null && sandbox.repos().containsKey(inferredRepo)) {
+            primaryRepos.add(inferredRepo);
+        }
+        if (targetRepos != null) {
+            for (String tr : targetRepos) {
+                if (tr != null && sandbox.repos().containsKey(tr.trim())) {
+                    primaryRepos.add(tr.trim());
+                }
+            }
+        }
 
-        for (String repo : priorityRepos) {
+        appendRankedFilesFromRepos(sandbox, fileTrees, primaryRepos, keywords, maxCharsPerFile, seen, loaded, 8);
+
+        // Only scan remaining unrelated repositories if primary repos yielded fewer than 2 files
+        if (loaded.size() < 2) {
+            appendRankedFilesFromRepos(sandbox, fileTrees, sandbox.repos().keySet(), keywords, maxCharsPerFile, seen, loaded, 8);
+        }
+        return loaded;
+    }
+
+    private void appendRankedFilesFromRepos(
+            RepoSandboxService.SandboxSession sandbox,
+            Map<String, List<String>> fileTrees,
+             Iterable<String> repos,
+            List<String> keywords,
+            int maxCharsPerFile,
+            Set<String> seen,
+            List<RepoSandboxService.FileContext> loaded,
+            int maxTotal) {
+        for (String repo : repos) {
+            if (loaded.size() >= maxTotal) return;
             var ws = sandbox.repos().get(repo);
             List<String> tree = fileTrees.get(repo);
             if (ws == null || tree == null) continue;
             List<String> ranked = tree.stream()
                     .filter(p -> p.startsWith("src/"))
                     .sorted((a, b) -> Integer.compare(scorePath(b, keywords), scorePath(a, keywords)))
-                    .limit(4)
+                    .limit(3)
                     .toList();
             for (String path : ranked) {
                 String key = repo + ":" + path;
@@ -1289,11 +1316,10 @@ public class TicketAiOrchestratorService {
                 var fc = repoSandboxService.readFile(ws, path, maxCharsPerFile, keywords);
                 if (fc != null) {
                     loaded.add(fc);
-                    if (loaded.size() >= 12) return loaded;
+                    if (loaded.size() >= maxTotal) return;
                 }
             }
         }
-        return loaded;
     }
 
     private List<RepoSandboxService.FileContext> reloadEditedFilesFull(
@@ -1306,7 +1332,7 @@ public class TicketAiOrchestratorService {
             if (e == null) continue;
             var ws = sandbox.repos().get(e.repository());
             if (ws == null) continue;
-            var full = repoSandboxService.readFile(ws, e.path(), 28_000, keywords);
+            var full = repoSandboxService.readFile(ws, e.path(), 22_000, keywords);
             if (full != null) {
                 byKey.put(e.repository() + ":" + e.path(), full);
             }
