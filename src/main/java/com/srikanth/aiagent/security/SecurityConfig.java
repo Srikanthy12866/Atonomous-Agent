@@ -40,7 +40,7 @@ public class SecurityConfig {
                 .exceptionHandling(ex -> ex.authenticationEntryPoint(new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED)))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
-                        .requestMatchers("/api/health", "/error").permitAll()
+                        .requestMatchers("/api/health", "/api/public/assistant/**", "/error").permitAll()
                         .requestMatchers("/api/tickets/**", "/api/ai/**").hasAnyAuthority("ROLE_ADMIN", "asset:tickets:admin")
                         .anyRequest().authenticated()
                 )
