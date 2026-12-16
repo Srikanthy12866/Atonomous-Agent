@@ -25,7 +25,7 @@ public class ProcessSandboxTestRunner implements SandboxTestRunner {
     public static final Map<String, List<String>> ALLOWLISTED_COMMANDS = Map.of(
             "backend.unit", List.of("mvn", "test", "-B"),
             "backend.security", List.of("mvn", "test", "-Dtest=*Security*,*RateLimiting*,*BotProtection*", "-B"),
-            "frontend.unit", List.of("npm", "test", "--", "--watchAll=false"),
+            "frontend.unit", List.of("npm", "test"),
             "frontend.build", List.of("npm", "run", "build"),
             "diagnostics.readonly", List.of("java", "-version")
     );

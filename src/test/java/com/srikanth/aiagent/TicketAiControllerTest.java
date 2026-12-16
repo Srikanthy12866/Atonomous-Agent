@@ -151,7 +151,8 @@ class TicketAiControllerTest {
         mockMvc.perform(get("/api/tickets/5001/ai/runs/" + runId + "/events")
                         .header("Authorization", "Bearer " + adminJwt))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$[0].eventType").value("AI_STARTED"));
+                .andExpect(jsonPath("$[0].eventType").value("AI_REQUESTED"))
+                .andExpect(jsonPath("$[1].eventType").value("AI_STARTED"));
 
         mockMvc.perform(get("/api/tickets/5001/ai/runs/" + runId + "/artifacts")
                         .header("Authorization", "Bearer " + adminJwt))

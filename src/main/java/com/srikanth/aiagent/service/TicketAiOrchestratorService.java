@@ -55,6 +55,7 @@ public class TicketAiOrchestratorService {
     private final double lowRiskConfidenceThreshold;
     private final String configuredProvider;
     private final String promptVersion;
+    private final String adminEmail;
 
     public TicketAiOrchestratorService(
             TicketAiRunRepository runRepository,
@@ -82,7 +83,8 @@ public class TicketAiOrchestratorService {
             @Value("${app.ai.auto-resolve-low-risk:false}") boolean autoResolveLowRisk,
             @Value("${app.ai.low-risk-confidence-threshold:0.90}") double lowRiskConfidenceThreshold,
             @Value("${app.ai.provider:heuristic}") String configuredProvider,
-            @Value("${app.ai.prompt-version:v1}") String promptVersion) {
+            @Value("${app.ai.prompt-version:v1}") String promptVersion,
+            @Value("${app.notification.admin-email:srikanthy12866@gmail.com}") String adminEmail) {
         this.runRepository = runRepository;
         this.eventRepository = eventRepository;
         this.testRunRepository = testRunRepository;
@@ -109,6 +111,7 @@ public class TicketAiOrchestratorService {
         this.lowRiskConfidenceThreshold = lowRiskConfidenceThreshold;
         this.configuredProvider = configuredProvider;
         this.promptVersion = promptVersion;
+        this.adminEmail = adminEmail;
     }
 
     public TicketAiRun createPendingRun(Long ticketId, StartAiRunRequest req, String actorEmail) {
@@ -209,6 +212,18 @@ public class TicketAiOrchestratorService {
                 ? req.similarTickets()
                 : backendTicketClient.fetchSimilarTickets(effectiveSource, bearerToken);
 
+        String targetRepo = repoContextService.inferRepositoryFromSource(effectiveSource);
+        List<Map<String, String>> effectiveRunbookHints = req.runbookHints();
+        if (effectiveRunbookHints == null || effectiveRunbookHints.isEmpty()) {
+            Map<String, String> snippets = repoContextService.discoverRelevantSnippets(
+                    targetRepo, effectiveTitle + " " + effectiveDescription);
+            if (!snippets.isEmpty()) {
+                effectiveRunbookHints = snippets.entrySet().stream()
+                        .map(e -> Map.of("file", targetRepo + "/" + e.getKey(), "snippet", e.getValue()))
+                        .toList();
+            }
+        }
+
         AnalyzeTicketRequest sanitizedRequest = new AnalyzeTicketRequest(
                 req.ticketCode(),
                 effectiveSource,
@@ -217,7 +232,7 @@ public class TicketAiOrchestratorService {
                 effectivePriority,
                 sanitizer.sanitize(effectiveSystemInfo),
                 similarTickets,
-                req.runbookHints(),
+                effectiveRunbookHints,
                 req.serviceHealth()
         );
 
@@ -256,7 +271,10 @@ public class TicketAiOrchestratorService {
             if (output.testPlan() != null && !output.testPlan().isEmpty()) {
                 run.setStatus("TESTING");
                 runRepository.save(run);
-                executeTestPlan(run.getId(), output.testPlan(), activeWorktreeDir);
+                Path testTarget = activeWorktreeDir != null
+                        ? activeWorktreeDir
+                        : repoContextService.resolveRepoRoot(run.getRepositoryName() != null ? run.getRepositoryName() : targetRepo);
+                executeTestPlan(run.getId(), output.testPlan(), testTarget);
                 recordEvent(run.getId(), "AI_TESTING_COMPLETED",
                         "Executed " + output.testPlan().size() + " allowlisted test-plan check(s).", null);
                 kafkaPublisher.publish("testing", ticketId, run.getId(), "TESTING", null);
@@ -279,6 +297,7 @@ public class TicketAiOrchestratorService {
             recordEvent(run.getId(), "AI_APPROVAL_REQUIRED",
                     "Run finished with status=" + run.getStatus() + ". Human review required.", null);
             kafkaPublisher.publish("approval_required", ticketId, run.getId(), run.getStatus(), checksum);
+            notifyAdminApprovalRequired(run);
             return run;
         } catch (Exception ex) {
             return failRun(run, ex.getMessage());
@@ -325,6 +344,7 @@ public class TicketAiOrchestratorService {
 
         TicketAiPatch savedPatch = patchProposalService.recordPatchProposal(
                 run.getId(),
+                proposal.repository(),
                 branch,
                 wtResult.baseCommitSha(),
                 wtResult.commitSha(),
@@ -360,6 +380,38 @@ public class TicketAiOrchestratorService {
         }
         List<TicketTestRun> testRuns = testRunRepository.findByAiRunIdOrderByIdAsc(runId);
         return !testRuns.isEmpty() && testRuns.stream().allMatch(t -> "PASS".equals(t.getStatus()));
+    }
+
+    public List<TicketAiRun> listAllRuns(String status) {
+        if (status != null && !status.isBlank()) {
+            return runRepository.findByStatusOrderByCreatedAtDesc(status.trim().toUpperCase());
+        }
+        return runRepository.findAllByOrderByCreatedAtDesc();
+    }
+
+    private void notifyAdminApprovalRequired(TicketAiRun run) {
+        if (adminEmail == null || adminEmail.isBlank()) {
+            return;
+        }
+        String risk = run.getRiskLevel() != null ? run.getRiskLevel() : "MEDIUM";
+        String ticketRef = run.getTicketCode() != null ? run.getTicketCode() : ("#" + run.getTicketId());
+        String subject = "[AI Agent Approval Required] " + risk + " risk — " + ticketRef;
+        StringBuilder body = new StringBuilder();
+        body.append("Hello Admin,\n\n")
+                .append("An AI resolution run requires your review & approval in the Admin Panel.\n\n")
+                .append("Ticket: ").append(ticketRef).append("\n")
+                .append("Run ID: ").append(run.getId()).append("\n")
+                .append("Status: ").append(run.getStatus()).append("\n")
+                .append("Risk Level: ").append(risk).append("\n")
+                .append("Category: ").append(run.getCategory()).append("\n")
+                .append("Summary: ").append(run.getSummary()).append("\n")
+                .append("Diagnosis: ").append(run.getDiagnosis()).append("\n");
+        if (run.getBranchName() != null && !run.getBranchName().isBlank()) {
+            body.append("Isolated Branch: ").append(run.getBranchName())
+                    .append(" (repo: ").append(run.getRepositoryName()).append(")\n");
+        }
+        body.append("\nPlease open the Admin Panel -> AI Approvals to inspect the diff, test results, and Approve or Reject.\n");
+        emailNotificationClient.sendNotification(adminEmail, subject, body.toString(), ticketRef);
     }
 
     public List<TicketAiRun> listRuns(Long ticketId) {

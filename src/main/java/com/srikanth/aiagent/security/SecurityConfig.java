@@ -41,7 +41,7 @@ public class SecurityConfig {
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
                         .requestMatchers("/api/health", "/error").permitAll()
-                        .requestMatchers("/api/tickets/**").hasAnyAuthority("ROLE_ADMIN", "asset:tickets:admin")
+                        .requestMatchers("/api/tickets/**", "/api/ai/**").hasAnyAuthority("ROLE_ADMIN", "asset:tickets:admin")
                         .anyRequest().authenticated()
                 )
                 .addFilterBefore(authFilter, UsernamePasswordAuthenticationFilter.class)

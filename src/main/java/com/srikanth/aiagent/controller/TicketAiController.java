@@ -76,6 +76,11 @@ public class TicketAiController {
         return ResponseEntity.status(HttpStatus.CREATED).body(completed);
     }
 
+    @GetMapping("/api/ai/runs")
+    public List<TicketAiRun> listAllRuns(@RequestParam(required = false) String status) {
+        return orchestrator.listAllRuns(status);
+    }
+
     @GetMapping("/api/tickets/{ticketId}/ai/runs")
     public List<TicketAiRun> listRuns(@PathVariable Long ticketId) {
         return orchestrator.listRuns(ticketId);

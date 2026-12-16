@@ -20,7 +20,7 @@ public class PatchProposalService {
 
     private static final Set<String> ALLOWED_REPO_PREFIXES = Set.of(
             "Go-Seek/src/", "srikanthy/src/", "go-seek-backend/src/",
-            "auth-service/src/", "email-service/src/", "ai-ticket-agent/src/", "docs/"
+            "auth-service/src/", "email-service/src/", "ai-ticket-agent/src/", "Atonomous-Agent/src/", "docs/"
     );
 
     private static final List<String> FORBIDDEN_PATH_FRAGMENTS = List.of(
@@ -37,6 +37,10 @@ public class PatchProposalService {
     }
 
     public void validatePatchScope(List<String> changedFiles, String branchName) {
+        validatePatchScope(changedFiles, branchName, null);
+    }
+
+    public void validatePatchScope(List<String> changedFiles, String branchName, String repositoryName) {
         if (branchName == null || branchName.isBlank()
                 || "main".equalsIgnoreCase(branchName.trim())
                 || "master".equalsIgnoreCase(branchName.trim())) {
@@ -58,7 +62,12 @@ public class PatchProposalService {
                     throw new SecurityException("Path touches restricted config or secret location: " + normalized);
                 }
             }
-            boolean inAllowedScope = ALLOWED_REPO_PREFIXES.stream().anyMatch(normalized::startsWith);
+            String scopedPath = normalized;
+            if (repositoryName != null && !repositoryName.isBlank()
+                    && (normalized.startsWith("src/") || normalized.startsWith("docs/"))) {
+                scopedPath = repositoryName.trim() + "/" + normalized;
+            }
+            boolean inAllowedScope = ALLOWED_REPO_PREFIXES.stream().anyMatch(scopedPath::startsWith);
             if (!inAllowedScope) {
                 throw new SecurityException("Path is outside approved repository scope: " + normalized);
             }
@@ -74,7 +83,20 @@ public class PatchProposalService {
             List<String> changedFiles,
             String explanation,
             String pullRequestUrl) {
-        validatePatchScope(changedFiles, branchName);
+        return recordPatchProposal(aiRunId, null, branchName, baseCommitSha, commitSha, diffContent, changedFiles, explanation, pullRequestUrl);
+    }
+
+    public TicketAiPatch recordPatchProposal(
+            Long aiRunId,
+            String repositoryName,
+            String branchName,
+            String baseCommitSha,
+            String commitSha,
+            String diffContent,
+            List<String> changedFiles,
+            String explanation,
+            String pullRequestUrl) {
+        validatePatchScope(changedFiles, branchName, repositoryName);
         if (diffContent == null || diffContent.isBlank()) {
             throw new IllegalArgumentException("diffContent cannot be blank");
         }
