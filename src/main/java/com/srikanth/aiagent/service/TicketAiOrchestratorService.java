@@ -636,12 +636,56 @@ public class TicketAiOrchestratorService {
     }
 
     public TicketAiRun retryRun(Long ticketId, Long runId, StartAiRunRequest req, String actorEmail, String bearerToken) {
+        return retryRun(ticketId, runId, req, actorEmail, bearerToken, null);
+    }
+
+    public TicketAiRun retryRun(
+            Long ticketId,
+            Long runId,
+            StartAiRunRequest req,
+            String actorEmail,
+            String bearerToken,
+            String additionalInfo) {
         TicketAiRun previous = getRun(ticketId, runId);
         if (ACTIVE_STATUSES.contains(previous.getStatus())) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Cannot retry while run is active");
         }
-        recordEvent(runId, "AI_RETRY_REQUESTED", "Retry requested by " + (actorEmail != null ? actorEmail : "admin"), null);
-        return startRun(ticketId, req, actorEmail, bearerToken);
+        String extra = additionalInfo == null ? "" : additionalInfo.trim();
+        if (!extra.isBlank()) {
+            recordEvent(runId, "ADMIN_INFO_PROVIDED",
+                    "Admin provided additional information: " + (extra.length() > 300 ? extra.substring(0, 300) + "..." : extra),
+                    null);
+        } else {
+            recordEvent(runId, "AI_RETRY_REQUESTED", "Retry requested by " + (actorEmail != null ? actorEmail : "admin"), null);
+        }
+
+        String baseTitle = (req != null && req.title() != null && !req.title().isBlank())
+                ? req.title()
+                : (previous.getSummary() != null && !previous.getSummary().isBlank()
+                        ? previous.getSummary()
+                        : "Ticket " + (previous.getTicketCode() != null ? previous.getTicketCode() : "#" + ticketId));
+        String baseDesc = (req != null && req.description() != null && !req.description().isBlank())
+                ? req.description()
+                : (previous.getDiagnosis() != null ? previous.getDiagnosis() : baseTitle);
+        if (!extra.isBlank()) {
+            baseDesc = baseDesc + "\n\nAdditional Admin Context:\n" + extra;
+        }
+        StartAiRunRequest effectiveReq = new StartAiRunRequest(
+                (req != null && req.ticketCode() != null && !req.ticketCode().isBlank()) ? req.ticketCode() : previous.getTicketCode(),
+                (req != null && req.appSource() != null && !req.appSource().isBlank()) ? req.appSource() : previous.getRepositoryName(),
+                baseTitle,
+                baseDesc,
+                req != null ? req.priority() : "MEDIUM",
+                req != null ? req.systemInfo() : null,
+                (req != null && req.idempotencyKey() != null && !req.idempotencyKey().isBlank())
+                        ? req.idempotencyKey()
+                        : ("retry-" + runId + "-" + System.currentTimeMillis()),
+                (req != null && req.requestedBy() != null && !req.requestedBy().isBlank()) ? req.requestedBy() : actorEmail,
+                req != null ? req.similarTickets() : null,
+                req != null ? req.runbookHints() : null,
+                req != null ? req.serviceHealth() : null
+        );
+        return startRun(ticketId, effectiveReq, actorEmail, bearerToken);
     }
 
     public TicketApproval addFeedback(Long ticketId, FeedbackRequest req, String actorEmail) {

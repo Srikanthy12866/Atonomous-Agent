@@ -200,10 +200,29 @@ public class TicketAiController {
     public TicketAiRun retryRun(
             @PathVariable Long ticketId,
             @PathVariable Long runId,
-            @RequestBody StartAiRunRequest request,
+            @RequestBody(required = false) Map<String, Object> body,
             @RequestHeader(value = "Authorization", required = false) String bearerToken,
             Authentication authentication) {
-        return orchestrator.retryRun(ticketId, runId, request, actor(authentication), bearerToken);
+        String additionalInfo = body != null && body.get("additionalInfo") != null
+                ? String.valueOf(body.get("additionalInfo"))
+                : null;
+        StartAiRunRequest req = null;
+        if (body != null && body.get("title") != null) {
+            req = new StartAiRunRequest(
+                    body.get("ticketCode") != null ? String.valueOf(body.get("ticketCode")) : null,
+                    body.get("appSource") != null ? String.valueOf(body.get("appSource")) : null,
+                    String.valueOf(body.get("title")),
+                    body.get("description") != null ? String.valueOf(body.get("description")) : null,
+                    body.get("priority") != null ? String.valueOf(body.get("priority")) : null,
+                    body.get("systemInfo") != null ? String.valueOf(body.get("systemInfo")) : null,
+                    body.get("idempotencyKey") != null ? String.valueOf(body.get("idempotencyKey")) : null,
+                    actor(authentication),
+                    null,
+                    null,
+                    null
+            );
+        }
+        return orchestrator.retryRun(ticketId, runId, req, actor(authentication), bearerToken, additionalInfo);
     }
 
     @PostMapping("/api/tickets/{ticketId}/ai/runs/{runId}/cancel")
