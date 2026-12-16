@@ -215,6 +215,12 @@ public class TicketAiOrchestratorService {
         if (requireCanonicalTicket && canonical == null) {
             return failRun(run, "Canonical ticket could not be retrieved from go-seek-backend");
         }
+        if (canonical != null && canonical.get("status") != null) {
+            String canonicalStatus = String.valueOf(canonical.get("status")).trim().toUpperCase();
+            if ("RESOLVED".equals(canonicalStatus) || "CLOSED".equals(canonicalStatus)) {
+                return failRun(run, "Ticket is already " + canonicalStatus + ". Reopen the ticket before running AI Fix again.");
+            }
+        }
 
         String effectiveCode = canonical != null && canonical.get("ticketCode") != null
                 ? String.valueOf(canonical.get("ticketCode"))
