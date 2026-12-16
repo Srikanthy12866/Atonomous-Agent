@@ -13,8 +13,11 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientResponseException;
 
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Google Gemini API provider (generativelanguage.googleapis.com).
@@ -27,18 +30,20 @@ public class GeminiAiProvider implements AiProvider {
     private static final Logger log = LoggerFactory.getLogger(GeminiAiProvider.class);
 
     private final String apiKey;
-    private final String modelName;
+    private final String configuredModelName;
+    private final AtomicReference<String> activeModelName = new AtomicReference<>();
     private final RestClient restClient;
     private final ObjectMapper objectMapper;
 
     public GeminiAiProvider(
             @Value("${app.ai.api-key:}") String apiKey,
             @Value("${app.ai.base-url:https://generativelanguage.googleapis.com/v1beta}") String baseUrl,
-            @Value("${app.ai.model:gemini-2.5-flash}") String modelName,
+            @Value("${app.ai.model:gemini-3.5-flash-lite}") String modelName,
             @Value("${app.ai.timeout-ms:40000}") int timeoutMs,
             ObjectMapper objectMapper) {
         this.apiKey = apiKey;
-        this.modelName = modelName;
+        this.configuredModelName = modelName;
+        this.activeModelName.set(modelName);
         this.objectMapper = objectMapper;
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
         factory.setConnectTimeout(timeoutMs);
@@ -56,7 +61,8 @@ public class GeminiAiProvider implements AiProvider {
 
     @Override
     public String modelName() {
-        return modelName;
+        String current = activeModelName.get();
+        return (current != null && !current.isBlank()) ? current : configuredModelName;
     }
 
     public boolean isConfigured() {
@@ -101,14 +107,7 @@ public class GeminiAiProvider implements AiProvider {
         );
 
         try {
-            String raw = restClient.post()
-                    .uri("/models/{model}:generateContent", modelName)
-                    .header("x-goog-api-key", apiKey.trim())
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .body(body)
-                    .retrieve()
-                    .body(String.class);
-
+            String raw = callGenerateContentWithFallback(body);
             JsonNode root = objectMapper.readTree(raw);
             String content = root.path("candidates").path(0).path("content").path("parts").path(0).path("text").asText();
             String cleaned = stripCodeFences(content);
@@ -138,6 +137,91 @@ public class GeminiAiProvider implements AiProvider {
             log.warn("Gemini API call failed: {}", ex.getMessage());
             throw new IllegalStateException("Gemini API failed (" + ex.getClass().getSimpleName() + "): " + ex.getMessage(), ex);
         }
+    }
+
+    private String callGenerateContentWithFallback(Map<String, Object> body) {
+        String candidateModel = modelName();
+        try {
+            return invokeGenerateContent(candidateModel, body);
+        } catch (RestClientResponseException ex) {
+            if (ex.getStatusCode().value() != 404) {
+                throw ex;
+            }
+            log.warn("Configured Gemini model '{}' returned 404; discovering latest available model via /models", candidateModel);
+            List<String> availableModels = discoverAvailableModels();
+            for (String discovered : availableModels) {
+                if (discovered.equals(candidateModel)) {
+                    continue;
+                }
+                try {
+                    String response = invokeGenerateContent(discovered, body);
+                    activeModelName.set(discovered);
+                    log.info("Switched active Gemini model to latest available '{}'", discovered);
+                    return response;
+                } catch (RestClientResponseException retryEx) {
+                    if (retryEx.getStatusCode().value() != 404) {
+                        throw retryEx;
+                    }
+                }
+            }
+            throw ex;
+        }
+    }
+
+    private String invokeGenerateContent(String targetModel, Map<String, Object> body) {
+        return restClient.post()
+                .uri("/models/{model}:generateContent", targetModel)
+                .header("x-goog-api-key", apiKey.trim())
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(body)
+                .retrieve()
+                .body(String.class);
+    }
+
+    private List<String> discoverAvailableModels() {
+        List<String> candidates = new ArrayList<>();
+        try {
+            String raw = restClient.get()
+                    .uri("/models")
+                    .header("x-goog-api-key", apiKey.trim())
+                    .retrieve()
+                    .body(String.class);
+            JsonNode modelsNode = objectMapper.readTree(raw).path("models");
+            if (modelsNode.isArray()) {
+                for (JsonNode m : modelsNode) {
+                    String fullName = m.path("name").asText("");
+                    String shortName = fullName.startsWith("models/") ? fullName.substring("models/".length()) : fullName;
+                    String lower = shortName.toLowerCase();
+                    if (!lower.startsWith("gemini-")
+                            || lower.contains("embedding")
+                            || lower.contains("imagen")
+                            || lower.contains("veo")
+                            || lower.contains("tts")
+                            || lower.contains("aqa")
+                            || lower.contains("audio")
+                            || lower.contains("robotics")) {
+                        continue;
+                    }
+                    boolean supportsGenerate = false;
+                    for (JsonNode method : m.path("supportedGenerationMethods")) {
+                        if ("generateContent".equals(method.asText())) {
+                            supportsGenerate = true;
+                            break;
+                        }
+                    }
+                    if (supportsGenerate) {
+                        candidates.add(shortName);
+                    }
+                }
+            }
+        } catch (Exception ex) {
+            log.warn("Failed to list Gemini models: {}", ex.getMessage());
+        }
+        // Prefer newest Gemini flash/pro models first
+        candidates.sort(Comparator
+                .comparing((String s) -> !s.contains("flash"))
+                .thenComparing(Comparator.reverseOrder()));
+        return candidates;
     }
 
     private String stripCodeFences(String text) {
