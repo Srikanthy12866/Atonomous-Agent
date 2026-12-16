@@ -43,7 +43,7 @@ public class RepoSandboxService {
     public record FileContext(String repository, String path, String content, boolean excerpted) {}
 
     private static final int MAX_EDITS = 40;
-    private static final int MAX_FILE_BYTES = 400_000;
+    private static final int MAX_FILE_BYTES = 600_000;
     private static final int MAX_CREATE_CHARS = 200_000;
     private static final int MAX_DIFF_CHARS = 60_000;
     private static final Set<String> SOURCE_EXTENSIONS = Set.of(
@@ -85,6 +85,28 @@ public class RepoSandboxService {
     // ------------------------------------------------------------------ clone
 
     public SandboxSession cloneAll(Long runId, Consumer<String> progress) {
+        return cloneRepositories(runId, repositories, progress);
+    }
+
+    /**
+     * Clones only the specified allowlisted repository(s) assigned to the ticket.
+     */
+    public SandboxSession cloneRepositories(Long runId, List<String> requestedRepos, Consumer<String> progress) {
+        List<String> reposToClone = new ArrayList<>();
+        if (requestedRepos != null) {
+            for (String req : requestedRepos) {
+                if (req == null || req.isBlank()) continue;
+                for (String configured : repositories) {
+                    if (configured.equalsIgnoreCase(req.trim()) && !reposToClone.contains(configured)) {
+                        reposToClone.add(configured);
+                    }
+                }
+            }
+        }
+        if (reposToClone.isEmpty() && !repositories.isEmpty()) {
+            reposToClone.add(repositories.get(0));
+        }
+
         Path root;
         try {
             Path base = sandboxDir.isBlank() ? null : Path.of(sandboxDir);
@@ -100,7 +122,7 @@ public class RepoSandboxService {
 
         Map<String, RepoWorkspace> cloned = new LinkedHashMap<>();
         List<String> failures = new ArrayList<>();
-        for (String repo : repositories) {
+        for (String repo : reposToClone) {
             Path dir = root.resolve(repo);
             String url = cloneBaseUrl + "/" + githubOwner + "/" + repo + ".git";
             progress.accept("Cloning " + githubOwner + "/" + repo + " ...");
@@ -200,30 +222,125 @@ public class RepoSandboxService {
     }
 
     static String excerpt(String content, List<String> keywords, int maxChars) {
+        if (content.length() <= maxChars) {
+            return content;
+        }
         String[] lines = content.split("\n", -1);
-        boolean[] keep = new boolean[lines.length];
-        List<String> kws = keywords == null ? List.of() : keywords.stream().map(k -> k.toLowerCase(Locale.ROOT)).toList();
-        for (int i = 0; i < lines.length; i++) {
-            String l = lines[i].toLowerCase(Locale.ROOT);
-            for (String k : kws) {
-                if (!k.isEmpty() && l.contains(k)) {
-                    for (int j = Math.max(0, i - 25); j <= Math.min(lines.length - 1, i + 25); j++) keep[j] = true;
-                    break;
+        List<String> kws = keywords == null ? List.of() : keywords.stream()
+                .filter(k -> k != null && !k.isBlank())
+                .map(k -> k.trim().toLowerCase(Locale.ROOT))
+                .distinct()
+                .toList();
+
+        // Compute inverse line-frequency weights so specific identifiers (e.g. 'busyContactId', 'reject')
+        // outweigh ubiquitous words (e.g. 'admin', 'const', 'button') across 3000+ line files.
+        double[] kwWeights = new double[kws.size()];
+        for (int k = 0; k < kws.size(); k++) {
+            String term = kws.get(k);
+            int df = 0;
+            for (String line : lines) {
+                if (line.toLowerCase(Locale.ROOT).contains(term)) {
+                    df++;
                 }
             }
+            kwWeights[k] = df == 0 ? 0.0 : (1.0 / Math.log(2.0 + df));
         }
+
+        double[] lineScores = new double[lines.length];
+        for (int i = 0; i < lines.length; i++) {
+            String lower = lines[i].toLowerCase(Locale.ROOT);
+            double s = 0.0;
+            for (int k = 0; k < kws.size(); k++) {
+                if (kwWeights[k] > 0.0 && lower.contains(kws.get(k))) {
+                    s += kwWeights[k];
+                }
+            }
+            lineScores[i] = s;
+        }
+
+        int windowSize = 70;
+        int step = 35;
+        List<int[]> windows = new ArrayList<>();
+        List<Double> windowScores = new ArrayList<>();
+        for (int start = 0; start < lines.length; start += step) {
+            int end = Math.min(lines.length, start + windowSize);
+            double ws = 0.0;
+            for (int i = start; i < end; i++) {
+                ws += lineScores[i];
+            }
+            if (ws > 0.0) {
+                windows.add(new int[]{start, end});
+                windowScores.add(ws);
+            }
+            if (end == lines.length) break;
+        }
+
+        boolean[] keep = new boolean[lines.length];
+        int charBudget = Math.max(1_000, maxChars - 600);
+        int usedChars = 0;
+
+        // Always keep top header/state declarations (~70 lines) when budget allows
+        int headerLines = Math.min(lines.length, 70);
+        for (int i = 0; i < headerLines; i++) {
+            int len = lines[i].length() + 1;
+            if (usedChars + len > charBudget / 3) break;
+            keep[i] = true;
+            usedChars += len;
+        }
+
+        // Rank windows by specificity score descending and greedily add lines within budget
+        List<Integer> order = new ArrayList<>();
+        for (int idx = 0; idx < windows.size(); idx++) order.add(idx);
+        order.sort((a, b) -> Double.compare(windowScores.get(b), windowScores.get(a)));
+
+        for (int idx : order) {
+            int[] w = windows.get(idx);
+            int added = 0;
+            for (int i = w[0]; i < w[1]; i++) {
+                if (!keep[i]) added += lines[i].length() + 1;
+            }
+            if (usedChars + added > charBudget) {
+                // Add partial high-scoring lines if almost full, otherwise try smaller window
+                for (int i = w[0]; i < w[1] && usedChars < charBudget; i++) {
+                    if (!keep[i] && usedChars + lines[i].length() + 1 <= charBudget) {
+                        keep[i] = true;
+                        usedChars += lines[i].length() + 1;
+                    }
+                }
+                continue;
+            }
+            for (int i = w[0]; i < w[1]; i++) keep[i] = true;
+            usedChars += added;
+            if (usedChars >= charBudget) break;
+        }
+
         StringBuilder sb = new StringBuilder();
         boolean any = false;
         int i = 0;
         while (i < lines.length && sb.length() < maxChars) {
-            if (!keep[i]) { i++; continue; }
+            if (!keep[i]) {
+                i++;
+                continue;
+            }
             int start = i;
             StringBuilder block = new StringBuilder();
-            while (i < lines.length && keep[i]) { block.append(lines[i]).append('\n'); i++; }
-            if (sb.length() + block.length() > maxChars) break;
-            sb.append("/* ---- excerpt: lines ").append(start + 1).append('-').append(i).append(" of ").append(lines.length).append(" ---- */\n");
+            while (i < lines.length && keep[i]) {
+                String lineWithNl = lines[i] + "\n";
+                if (sb.length() + block.length() + lineWithNl.length() + 64 > maxChars) {
+                    break;
+                }
+                block.append(lineWithNl);
+                i++;
+            }
+            if (block.isEmpty()) break;
+            sb.append("/* ---- excerpt: lines ").append(start + 1).append('-').append(i)
+                    .append(" of ").append(lines.length).append(" ---- */\n");
             sb.append(block);
             any = true;
+            // Skip remaining kept lines in this block if we hit maxChars
+            while (i < lines.length && keep[i] && sb.length() + 80 >= maxChars) {
+                i++;
+            }
         }
         if (!any) {
             return content.substring(0, Math.min(maxChars, content.length()));

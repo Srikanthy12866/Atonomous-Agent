@@ -153,7 +153,15 @@ class AutonomousWorkflowIntegrationTest {
                 ));
         when(plannerMock.selectFiles(eq("TCK-9001"), any(), any(), any(), any(), anyMap()))
                 .thenReturn(List.of(new AgentCodePlannerService.SelectedFile("srikanthy", "src/pages/Banner.jsx")));
-        when(plannerMock.planCodeChanges(eq("TCK-9001"), any(), any(), any(), any(), any(), anyList(), anyList()))
+        // First pass returns empty edits=[] (reproducing TCK-717591 failure), second pass self-repairs with concrete REPLACE edit!
+        when(plannerMock.planCodeChanges(eq("TCK-9001"), any(), any(), any(), any(), any(), anyList(), eq(List.of())))
+                .thenReturn(new AgentCodePlannerService.CodeChangePlan(
+                        false, List.of(), "FRONTEND_UI", "MEDIUM", "MEDIUM", 0.90,
+                        "Update Banner heading to Srikanth Portal",
+                        "In src/pages/Banner.jsx, 'Old Title' needs to be updated.",
+                        null, List.of(), List.of(), List.of()
+                ));
+        when(plannerMock.planCodeChanges(eq("TCK-9001"), any(), any(), any(), any(), any(), anyList(), argThat(errs -> errs != null && !errs.isEmpty())))
                 .thenReturn(new AgentCodePlannerService.CodeChangePlan(
                         false, List.of(), "FRONTEND_UI", "MEDIUM", "MEDIUM", 0.95,
                         "Update Banner heading to Srikanth Portal",

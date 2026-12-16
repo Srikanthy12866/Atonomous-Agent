@@ -297,4 +297,109 @@ class AiSafetyAndValidationTest {
             }
         }
     }
+
+    @Test
+    void projectMappingAndCloneRepositoriesClonesOnlyAssignedProject() throws Exception {
+        RepoContextService ctx = new RepoContextService(".", sanitizer);
+        assertEquals("srikanthy", ctx.inferRepositoryFromSource("Portfolio"));
+        assertEquals("srikanthy", ctx.inferRepositoryFromSource("Srikanthy-Portfolio"));
+        assertEquals("Go-Seek", ctx.inferRepositoryFromSource("Go-Seek"));
+        assertEquals("go-seek-backend", ctx.inferRepositoryFromSource("go-seek-backend"));
+        assertEquals("auth-service", ctx.inferRepositoryFromSource("auth-service"));
+        assertEquals("email-service", ctx.inferRepositoryFromSource("email-service"));
+        assertEquals("Atonomous-Agent", ctx.inferRepositoryFromSource("Atonomous-Agent"));
+
+        CommandRunner runner = new CommandRunner();
+        Path tempRoot = java.nio.file.Files.createTempDirectory("single-repo-clone-");
+        RepoSandboxService.SandboxSession session = null;
+        // Configure 3 repos, but request cloning ONLY 'srikanthy'
+        RepoSandboxService sandboxService = new RepoSandboxService(
+                runner,
+                new PatchProposalService(Mockito.mock(TicketAiPatchRepository.class), new ObjectMapper()),
+                "",
+                "Srikanthy12866",
+                tempRoot.toUri().toString(),
+                "srikanthy,go-seek-backend,auth-service",
+                "",
+                30_000L
+        );
+        try {
+            Path bare = tempRoot.resolve("Srikanthy12866").resolve("srikanthy.git");
+            java.nio.file.Files.createDirectories(bare);
+            assertTrue(runner.run(bare, List.of("git", "init", "--bare", "--initial-branch=main"), 15_000, Map.of()).ok());
+
+            Path work = tempRoot.resolve("work");
+            java.nio.file.Files.createDirectories(work.resolve("src"));
+            java.nio.file.Files.writeString(work.resolve("src/Main.jsx"), "export const x = 1;\n");
+            assertTrue(runner.run(work, List.of("git", "init", "--initial-branch=main"), 15_000, Map.of()).ok());
+            assertTrue(runner.run(work, List.of("git", "add", "-A"), 15_000, Map.of()).ok());
+            assertTrue(runner.run(work, List.of("git", "-c", "user.name=T", "-c", "user.email=t@l", "commit", "-m", "init"), 15_000, Map.of()).ok());
+            assertTrue(runner.run(work, List.of("git", "remote", "add", "origin", bare.toUri().toString()), 15_000, Map.of()).ok());
+            assertTrue(runner.run(work, List.of("git", "push", "-u", "origin", "main"), 15_000, Map.of()).ok());
+
+            // Note: go-seek-backend.git and auth-service.git do NOT even exist in tempRoot, proving only srikanthy is cloned!
+            session = sandboxService.cloneRepositories(888L, List.of("srikanthy"), msg -> {});
+            assertEquals(1, session.repos().size());
+            assertTrue(session.repos().containsKey("srikanthy"));
+            assertTrue(session.failures().isEmpty());
+        } finally {
+            sandboxService.cleanup(session);
+            try (var walk = java.nio.file.Files.walk(tempRoot)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { java.nio.file.Files.deleteIfExists(p); } catch (java.io.IOException ignored) {}
+                });
+            }
+        }
+    }
+
+    @Test
+    void largeFileExcerptFindsSpecificLinesDeepIn3500LineFileDespiteUbiquitousKeywords() throws Exception {
+        CommandRunner runner = new CommandRunner();
+        Path tempRoot = java.nio.file.Files.createTempDirectory("large-excerpt-test-");
+        RepoSandboxService sandboxService = new RepoSandboxService(
+                runner,
+                new PatchProposalService(Mockito.mock(TicketAiPatchRepository.class), new ObjectMapper()),
+                "",
+                "Srikanthy12866",
+                tempRoot.toUri().toString(),
+                "srikanthy",
+                "",
+                30_000L
+        );
+        try {
+            java.nio.file.Files.createDirectories(tempRoot.resolve("src/pages/admin"));
+            StringBuilder bigFile = new StringBuilder();
+            for (int i = 1; i <= 3500; i++) {
+                if (i == 2650) {
+                    bigFile.append("  const confirmAndRejectContact = () => { setBusyContactId(msg.id); };\n");
+                } else {
+                    bigFile.append("  // admin panel status button loading row ").append(i).append(" padding text to exceed 150kb size\n");
+                }
+            }
+            Path target = tempRoot.resolve("src/pages/admin/index.jsx");
+            java.nio.file.Files.writeString(target, bigFile.toString());
+            RepoSandboxService.RepoWorkspace ws = new RepoSandboxService.RepoWorkspace("srikanthy", tempRoot, "main", "abc12345");
+
+            // 1. With 180k primary file budget, the entire 3500-line file is read in full without excerpting
+            var fullCtx = sandboxService.readFile(ws, "src/pages/admin/index.jsx", 300_000,
+                    List.of("admin", "button", "loading", "status", "confirmAndRejectContact", "busyContactId"));
+            assertNotNull(fullCtx);
+            assertFalse(fullCtx.excerpted());
+            assertTrue(fullCtx.content().contains("confirmAndRejectContact"));
+
+            // 2. Even under a tight 12,000-char excerpt cap, specificity-weighted windows surface line 2650!
+            var excerptCtx = sandboxService.readFile(ws, "src/pages/admin/index.jsx", 12_000,
+                    List.of("admin", "button", "loading", "status", "confirmAndRejectContact", "busyContactId"));
+            assertNotNull(excerptCtx);
+            assertTrue(excerptCtx.excerpted());
+            assertTrue(excerptCtx.content().contains("confirmAndRejectContact"),
+                    "Expected deep specific match on line 2650 in excerpt, got length=" + excerptCtx.content().length());
+        } finally {
+            try (var walk = java.nio.file.Files.walk(tempRoot)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try { java.nio.file.Files.deleteIfExists(p); } catch (java.io.IOException ignored) {}
+                });
+            }
+        }
+    }
 }

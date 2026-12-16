@@ -66,8 +66,17 @@ public class RepoContextService {
         if (appSource == null || appSource.isBlank()) {
             return "go-seek-backend";
         }
-        String lower = appSource.toLowerCase();
-        if (lower.contains("srikanthy") || lower.contains("portfolio") || lower.contains("frontend") || lower.contains("ui")) {
+        String trimmed = appSource.trim();
+        for (String allowed : ALLOWED_REPOS) {
+            if (allowed.equalsIgnoreCase(trimmed)) {
+                return "ai-ticket-agent".equalsIgnoreCase(allowed) ? "Atonomous-Agent" : allowed;
+            }
+        }
+        String lower = trimmed.toLowerCase(java.util.Locale.ROOT);
+        if (lower.contains("backend") || lower.contains("taskmanager")) {
+            return "go-seek-backend";
+        }
+        if (lower.contains("srikanthy") || lower.contains("portfolio") || lower.contains("frontend") || lower.contains("website") || lower.contains("ui")) {
             return "srikanthy";
         }
         if (lower.contains("auth")) {
@@ -76,10 +85,10 @@ public class RepoContextService {
         if (lower.contains("email")) {
             return "email-service";
         }
-        if (lower.contains("ai") || lower.contains("agent") || lower.contains("autonomous")) {
+        if (lower.contains("ai") || lower.contains("agent") || lower.contains("autonomous") || lower.contains("atonomous")) {
             return "Atonomous-Agent";
         }
-        if (lower.contains("desktop") || lower.contains("electron")) {
+        if (lower.contains("go-seek") || lower.contains("goseek") || lower.contains("desktop") || lower.contains("electron")) {
             return "Go-Seek";
         }
         return "go-seek-backend";

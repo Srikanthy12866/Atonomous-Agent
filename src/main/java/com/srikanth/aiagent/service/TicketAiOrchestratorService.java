@@ -313,15 +313,21 @@ public class TicketAiOrchestratorService {
 
         RepoSandboxService.SandboxSession sandbox = null;
         try {
-            // STEP 1: Understand ticket details & ask ALL clarifying queries at once if needed
+            // STEP 1: Identify assigned project repository & check if any clarifications are needed
             run.setStatus("UNDERSTANDING_TICKET");
             run = runRepository.save(run);
-            recordEvent(run.getId(), "UNDERSTANDING_TICKET",
-                    "Analyzing ticket requirements and checking if any clarifications are needed...", null);
 
             List<String> configuredRepos = repoSandboxService.configuredRepositories();
+            String assignedRepo = resolveAssignedRepository(appSource, configuredRepos);
+            List<String> targetReposForTicket = List.of(assignedRepo);
+            run.setRepositoryName(assignedRepo);
+            run = runRepository.save(run);
+
+            recordEvent(run.getId(), "UNDERSTANDING_TICKET",
+                    "Analyzing ticket requirements for assigned project '" + assignedRepo + "' (source=" + appSource + ")...", null);
+
             AgentCodePlannerService.ClarificationCheck check = agentCodePlannerService.checkClarifications(
-                    ticketCode, appSource, title, description, priority, systemInfo, run.getAdminContext(), configuredRepos);
+                    ticketCode, appSource, title, description, priority, systemInfo, run.getAdminContext(), targetReposForTicket);
             run.setModelName(geminiProvider.modelName());
 
             applyClassificationMetadata(run, check.category(), check.severity(), check.riskLevel(),
@@ -341,27 +347,27 @@ public class TicketAiOrchestratorService {
                 return run;
             }
 
-            // STEP 2: Clone all listed repositories into disposable sandbox with provided credentials
+            // STEP 2: Clone ONLY the assigned project repository into disposable sandbox
             if (!pullRequestAdapter.isGitHubConfigured()) {
                 return failRun(run, "GITHUB_TOKEN is required to clone repositories and push ticket branches.");
             }
             run.setStatus("CLONING_REPOS");
             run = runRepository.save(run);
             recordEvent(run.getId(), "CLONING_REPOS_STARTED",
-                    "Cloning configured repositories into isolated sandbox: " + String.join(", ", configuredRepos), null);
+                    "Cloning assigned project repository into isolated sandbox: " + assignedRepo, null);
 
             final Long runId = run.getId();
-            sandbox = repoSandboxService.cloneAll(runId, msg -> {
+            sandbox = repoSandboxService.cloneRepositories(runId, targetReposForTicket, msg -> {
                 log.info("[AI-AGENT] Run #{} {}", runId, msg);
                 recordEvent(runId, "REPO_CLONE", msg, null);
             });
 
             if (sandbox.repos().isEmpty()) {
-                return failRun(run, "Failed to clone any configured repository into sandbox: "
+                return failRun(run, "Failed to clone assigned repository '" + assignedRepo + "' into sandbox: "
                         + String.join("; ", sandbox.failures()));
             }
 
-            // STEP 3: Inspect cloned repositories & generate necessary code changes
+            // STEP 3: Inspect cloned repository & generate necessary code changes
             run.setStatus("GENERATING_CHANGES");
             run = runRepository.save(run);
 
@@ -378,11 +384,13 @@ public class TicketAiOrchestratorService {
                     check.searchKeywords());
 
             List<RepoSandboxService.FileContext> fileContexts = loadCandidateFiles(
-                    sandbox, fileTrees, selected, check.targetRepositories(), appSource, keywords, 10_000);
+                    sandbox, fileTrees, selected, targetReposForTicket, appSource,
+                    title + " " + description + " " + (run.getAdminContext() == null ? "" : run.getAdminContext()),
+                    keywords, 180_000);
 
             recordEvent(run.getId(), "CODEBASE_INSPECTED",
-                    "Inspected " + fileContexts.size() + " relevant source file(s) across "
-                            + sandbox.repos().size() + " cloned repositories.", null);
+                    "Inspected " + fileContexts.size() + " relevant source file(s) in assigned repository '"
+                            + assignedRepo + "'.", null);
 
             AgentCodePlannerService.CodeChangePlan plan = agentCodePlannerService.planCodeChanges(
                     ticketCode, appSource, title, description, priority, run.getAdminContext(), fileContexts, List.of());
@@ -403,13 +411,38 @@ public class TicketAiOrchestratorService {
                 return run;
             }
 
+            List<RepoSandboxService.FileEdit> edits = toSandboxEdits(plan.edits());
+            if (edits.isEmpty()) {
+                recordEvent(run.getId(), "EDIT_SELF_REPAIR",
+                        "Pass 1 returned diagnosis without file edits; reloading full target files and retrying code generation...", null);
+                List<String> retryKeywords = AgentCodePlannerService.extractKeywords(
+                        (plan.summary() == null ? "" : plan.summary()) + " " + (plan.diagnosis() == null ? "" : plan.diagnosis()),
+                        keywords);
+                List<RepoSandboxService.FileContext> fullContexts = loadCandidateFiles(
+                        sandbox, fileTrees, selected, targetReposForTicket, appSource,
+                        title + " " + description + " " + (plan.diagnosis() == null ? "" : plan.diagnosis()),
+                        retryKeywords, 180_000);
+                plan = agentCodePlannerService.planCodeChanges(
+                        ticketCode,
+                        appSource,
+                        title,
+                        description,
+                        priority,
+                        run.getAdminContext(),
+                        fullContexts,
+                        List.of("CRITICAL: Your previous response returned edits=[] (empty) with diagnosis: \""
+                                + truncateOneLine(plan.diagnosis(), 260)
+                                + "\". You MUST return at least one concrete REPLACE or CREATE edit in 'edits' with exact verbatim 'find' text copied from the provided files."));
+                run.setModelName(geminiProvider.modelName());
+                edits = toSandboxEdits(plan.edits());
+            }
+
             List<AiStructuredOutput.TestPlanItem> validTests = sanitizeTestPlan(plan.testPlan());
             applyClassificationMetadata(run, plan.category(), plan.severity(), plan.riskLevel(),
                     plan.confidenceScore(), plan.summary(), plan.diagnosis(), plan.recommendedActions());
             run.setTestPlanJson(writeJson(validTests));
             run.setMissingInformationJson("[]");
 
-            List<RepoSandboxService.FileEdit> edits = toSandboxEdits(plan.edits());
             if (edits.isEmpty()) {
                 return failRun(run, "AI model did not produce any file edits for this ticket. Diagnosis: " + run.getDiagnosis());
             }
@@ -1242,17 +1275,56 @@ public class TicketAiOrchestratorService {
 
     // ------------------------------------------------------------------ helpers
 
+    private String resolveAssignedRepository(String appSource, List<String> configuredRepos) {
+        String inferred = repoContextService.inferRepositoryFromSource(appSource);
+        if (configuredRepos != null && !configuredRepos.isEmpty()) {
+            for (String repo : configuredRepos) {
+                if (repo.equalsIgnoreCase(inferred)) {
+                    return repo;
+                }
+            }
+            return configuredRepos.get(0);
+        }
+        return inferred;
+    }
+
     private List<RepoSandboxService.FileContext> loadCandidateFiles(
             RepoSandboxService.SandboxSession sandbox,
             Map<String, List<String>> fileTrees,
             List<AgentCodePlannerService.SelectedFile> modelSelected,
             List<String> targetRepos,
             String appSource,
+            String rawContextText,
             List<String> keywords,
-            int maxCharsPerFile) {
+            int primaryFileMaxChars) {
         List<RepoSandboxService.FileContext> loaded = new ArrayList<>();
         Set<String> seen = new LinkedHashSet<>();
+        final int totalBudgetChars = 210_000;
+        int usedChars = 0;
 
+        // 1. Prioritize any file path explicitly mentioned in ticket/diagnosis text (e.g. "src/pages/admin/index.jsx")
+        if (rawContextText != null && !rawContextText.isBlank()) {
+            String lowerText = rawContextText.toLowerCase(Locale.ROOT);
+            for (var entry : fileTrees.entrySet()) {
+                var ws = sandbox.repos().get(entry.getKey());
+                if (ws == null || entry.getValue() == null) continue;
+                for (String path : entry.getValue()) {
+                    if (path.contains("/") && lowerText.contains(path.toLowerCase(Locale.ROOT))) {
+                        String key = ws.repository() + ":" + path;
+                        if (!seen.add(key)) continue;
+                        int cap = loaded.isEmpty() ? primaryFileMaxChars : Math.min(40_000, Math.max(8_000, totalBudgetChars - usedChars));
+                        var fc = repoSandboxService.readFile(ws, path, cap, keywords);
+                        if (fc != null) {
+                            loaded.add(fc);
+                            usedChars += fc.content().length();
+                            if (loaded.size() >= 6 || usedChars >= totalBudgetChars) return loaded;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Load model-selected files (giving the #1 primary file up to primaryFileMaxChars = 180k chars in full!)
         if (modelSelected != null) {
             for (var sf : modelSelected) {
                 if (sf == null || sf.repository() == null || sf.path() == null) continue;
@@ -1260,15 +1332,19 @@ public class TicketAiOrchestratorService {
                 if (ws == null) continue;
                 String key = ws.repository() + ":" + sf.path().trim();
                 if (!seen.add(key)) continue;
-                var fc = repoSandboxService.readFile(ws, sf.path().trim(), maxCharsPerFile, keywords);
+                int remaining = totalBudgetChars - usedChars;
+                if (remaining < 4_000) return loaded;
+                int cap = loaded.isEmpty() ? Math.min(primaryFileMaxChars, remaining) : Math.min(35_000, remaining);
+                var fc = repoSandboxService.readFile(ws, sf.path().trim(), cap, keywords);
                 if (fc != null) {
                     loaded.add(fc);
-                    if (loaded.size() >= 8) return loaded;
+                    usedChars += fc.content().length();
+                    if (loaded.size() >= 6 || usedChars >= totalBudgetChars) return loaded;
                 }
             }
         }
 
-        // Supplement with keyword-ranked files from target/inferred repositories first
+        // 3. Supplement with keyword-ranked files from target/inferred repositories if budget remains
         Set<String> primaryRepos = new LinkedHashSet<>();
         String inferredRepo = repoContextService.inferRepositoryFromSource(appSource);
         if (inferredRepo != null && sandbox.repos().containsKey(inferredRepo)) {
@@ -1282,11 +1358,14 @@ public class TicketAiOrchestratorService {
             }
         }
 
-        appendRankedFilesFromRepos(sandbox, fileTrees, primaryRepos, keywords, maxCharsPerFile, seen, loaded, 8);
+        int remaining = totalBudgetChars - usedChars;
+        if (remaining >= 6_000 && loaded.size() < 5) {
+            int perSupplementCap = loaded.isEmpty() ? Math.min(primaryFileMaxChars, remaining) : Math.min(20_000, remaining);
+            appendRankedFilesFromRepos(sandbox, fileTrees, primaryRepos, keywords, perSupplementCap, seen, loaded, 5);
+        }
 
-        // Only scan remaining unrelated repositories if primary repos yielded fewer than 2 files
-        if (loaded.size() < 2) {
-            appendRankedFilesFromRepos(sandbox, fileTrees, sandbox.repos().keySet(), keywords, maxCharsPerFile, seen, loaded, 8);
+        if (loaded.isEmpty()) {
+            appendRankedFilesFromRepos(sandbox, fileTrees, sandbox.repos().keySet(), keywords, 40_000, seen, loaded, 4);
         }
         return loaded;
     }
@@ -1332,7 +1411,7 @@ public class TicketAiOrchestratorService {
             if (e == null) continue;
             var ws = sandbox.repos().get(e.repository());
             if (ws == null) continue;
-            var full = repoSandboxService.readFile(ws, e.path(), 22_000, keywords);
+            var full = repoSandboxService.readFile(ws, e.path(), 180_000, keywords);
             if (full != null) {
                 byKey.put(e.repository() + ":" + e.path(), full);
             }
