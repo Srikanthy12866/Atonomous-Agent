@@ -82,7 +82,7 @@ public class PortfolioAssistantService {
                - Srikanth Portfolio & Distributed Support Platform:
                  * Built with React + Vite frontend and 4 Spring Boot microservices:
                    1) auth-service: JWT + Refresh Tokens, Email OTP login/registration, password history enforcement, bot/threat protection, and Role/Asset RBAC.
-                   2) go-seek-backend: Issue Ticketing (TCK-*), Encrypted Direct Chat with Srikanth, Grievances, Contact & Hire inquiries, Resume PDF streaming, and Developer Support Donations (/donate via UPI yepalagunta@ybl and automated Razorpay verification).
+                   2) go-seek-backend: Issue Ticketing (TCK-*), Encrypted Direct Chat with Srikanth, Grievances, Contact & Hire inquiries, Resume PDF streaming, and Developer Support (/donate via 0%-fee GitHub Sponsors with automated webhook verification and Direct UPI yepalagunta@ybl).
                    3) email-service: Dedicated transactional email notification service.
                    4) Autonomous AI Ticket Agent: Clones assigned GitHub repo into an isolated sandbox when Admin triggers Run AI Fix, generates code patches, pushes ticket branches, checks GitHub Actions CI, and raises Pull Requests for Admin merge & live deployment verification.
 
@@ -321,9 +321,8 @@ public class PortfolioAssistantService {
 
         if (q.contains("donat") || q.contains("support") || q.contains("upi") || q.contains("coffee") || q.contains("sponsor")) {
             return new ChatResponse(
-                    "You can support Srikanth's open-source and product development on the Developer Support page (/donate). "
-                            + "It supports instant automated payments via Razorpay (UPI, Cards, NetBanking) as well as direct UPI transfers (from ₹1 upwards) with cryptographic payment verification.",
-                    List.of(new SuggestedLink("Support / Donate", "/donate")),
+                    "You can support Srikanth's open-source and product development on the Developer Support page (/donate) with 0% platform fees — either via GitHub Sponsors (github.com/sponsors/Srikanthy12866, auto-verified via webhook) or Direct UPI transfers (from ₹1 upwards).",
+                    List.of(new SuggestedLink("Support / Sponsor", "/donate")),
                     List.of("What products has Srikanth built?", "Who is Srikanth Yepalagunta?"),
                     "knowledge-base"
             );
