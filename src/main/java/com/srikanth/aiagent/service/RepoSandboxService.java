@@ -367,6 +367,11 @@ public class RepoSandboxService {
         return gitOut(ws.dir(), "rev-parse", "HEAD");
     }
 
+    /** Verifies staged/committed diff has zero conflict markers or git structural errors. */
+    public CommandRunner.Result verifyDiffIntegrity(RepoWorkspace ws) {
+        return git(ws.dir(), "diff", "--check", ws.baseSha(), "HEAD");
+    }
+
     // ------------------------------------------------------------------ branch naming
 
     /** ai/&lt;TICKET-CODE&gt;-&lt;title-slug&gt;-r&lt;runId&gt; - always under ai/, never main/master. */

@@ -430,21 +430,53 @@ public class TicketAiOrchestratorService {
                             + String.join(", ", applied.changedFiles()), null);
 
             // STEP 4: Commit & push changes into respective repositories on ticket-named branch
+            String branchName = RepoSandboxService.buildBranchName(ticketCode, title, run.getId());
+            run.setRepositoryName(String.join(",", applied.changedRepositories()));
+            run.setBranchName(branchName);
             run.setStatus("PUSHING_BRANCH");
             run = runRepository.save(run);
 
-            String branchName = RepoSandboxService.buildBranchName(ticketCode, title, run.getId());
             String commitMessage = "fix(" + ticketCode + "): " + truncateOneLine(run.getSummary(), 72);
 
             Map<String, String> repoCommits = new LinkedHashMap<>();
+            Map<String, TicketAiPatch> savedPatches = new LinkedHashMap<>();
+            String firstCommit = null;
+
             for (String repoName : applied.changedRepositories()) {
                 RepoSandboxService.RepoWorkspace ws = sandbox.repos().get(repoName);
                 String commitSha = repoSandboxService.commitOnBranch(ws, branchName, commitMessage);
                 if (commitSha == null || commitSha.isBlank()) {
                     continue;
                 }
+                if (firstCommit == null) firstCommit = commitSha;
+                List<String> changedFiles = repoSandboxService.changedFiles(ws);
+                for (String cf : changedFiles) {
+                    recordEvent(run.getId(), "FILE_MODIFIED",
+                            "Modified " + repoName + "/" + cf + " on branch " + branchName, null);
+                }
+
+                String diff = repoSandboxService.diffAgainstBase(ws);
                 repoSandboxService.push(ws, branchName);
                 repoCommits.put(repoName, commitSha);
+
+                // Persist patch & diff IMMEDIATELY so Admin can view live changes while tests run!
+                TicketAiPatch patch = patchProposalService.recordRepositoryPatch(
+                        run.getId(),
+                        repoName,
+                        branchName,
+                        ws.baseSha(),
+                        commitSha,
+                        diff,
+                        changedFiles,
+                        plan.explanation() != null ? plan.explanation() : run.getSummary(),
+                        null,
+                        null,
+                        "BRANCH_PUSHED"
+                );
+                patch.setMergeStatus("TESTING_IN_PROGRESS");
+                patch = patchRepository.save(patch);
+                savedPatches.put(repoName, patch);
+
                 recordEvent(run.getId(), "BRANCH_PUSHED",
                         "Pushed branch '" + branchName + "' to " + repoName + " (commit " + shortSha(commitSha) + ").", null);
             }
@@ -453,9 +485,12 @@ public class TicketAiOrchestratorService {
                 return failRun(run, "No effective file diff remained after staging changes.");
             }
 
-            // STEP 5: Test whether the changes are working properly
+            run.setRepositoryName(String.join(",", repoCommits.keySet()));
+            run.setCommitSha(firstCommit);
             run.setStatus("TESTING");
             run = runRepository.save(run);
+
+            // STEP 5: Test whether the changes are working properly
             recordEvent(run.getId(), "AI_TESTING_STARTED",
                     "Verifying changes across " + repoCommits.size() + " repository(s)...", null);
 
@@ -467,7 +502,22 @@ public class TicketAiOrchestratorService {
                 String commitSha = entry.getValue();
                 RepoSandboxService.RepoWorkspace ws = sandbox.repos().get(repoName);
 
-                // 5a. Run local sandbox allowlisted tests if enabled on host
+                // 5a. In-container git diff & conflict-marker integrity check
+                Instant diffStart = Instant.now();
+                CommandRunner.Result diffCheck = repoSandboxService.verifyDiffIntegrity(ws);
+                boolean hasConflictMarkers = ws != null && repoSandboxService.diffAgainstBase(ws).contains("<<<<<<<");
+                boolean diffOk = !hasConflictMarkers && (diffCheck.ok() || diffCheck.stdout().isBlank());
+                saveTestRun(run.getId(), "DIFF_INTEGRITY", "git.diff.check:" + repoName,
+                        diffOk ? "PASS" : "FAIL", diffOk ? 0 : 1, true, commitSha,
+                        diffCheck.durationMs(),
+                        diffOk ? "Verified clean commit & zero conflict markers on " + repoName : "Conflict markers detected",
+                        diffCheck.stdout(), diffCheck.stderr(), "git://diff-check/" + repoName, diffStart, Instant.now());
+                if (!diffOk) {
+                    anyTestFailed = true;
+                    failureDetail.append(repoName).append(" diff integrity check failed; ");
+                }
+
+                // 5b. Run local sandbox allowlisted tests if enabled on host
                 if (sandboxEnabled && !validTests.isEmpty()) {
                     for (var item : validTests) {
                         if (!isTestApplicableToRepo(item.testKey(), repoName)) continue;
@@ -485,7 +535,7 @@ public class TicketAiOrchestratorService {
                     }
                 }
 
-                // 5b. Check GitHub Actions CI on pushed branch commit
+                // 5c. Check GitHub Actions CI on pushed branch commit
                 Instant ciStart = Instant.now();
                 PullRequestAdapter.CiCheckResult ci = pullRequestAdapter.awaitCommitWorkflowChecks(repoName, commitSha, 45_000L);
                 long ciDur = Math.max(0L, Instant.now().toEpochMilli() - ciStart.toEpochMilli());
@@ -496,7 +546,7 @@ public class TicketAiOrchestratorService {
                         ci.htmlUrl() != null ? ci.htmlUrl() : ("github://commits/" + repoName + "/" + commitSha),
                         ciStart, Instant.now());
                 recordEvent(run.getId(), "GITHUB_CI_CHECKED",
-                        "GitHub verification for " + repoName + "@" + shortSha(commitSha) + ": " + ci.status() + " (" + ci.summary() + ")", null);
+                        "GitHub Actions CI for " + repoName + "@" + shortSha(commitSha) + ": " + ci.status() + " (" + ci.summary() + ")", null);
                 if ("FAIL".equals(ci.status())) {
                     anyTestFailed = true;
                     failureDetail.append(repoName).append(" CI failed: ").append(ci.summary()).append("; ");
@@ -509,15 +559,10 @@ public class TicketAiOrchestratorService {
 
             // STEP 6: Open Pull Request(s) & raise Merge Request in Admin Panel
             List<String> prSummaries = new ArrayList<>();
-            String firstCommit = null;
             for (var entry : repoCommits.entrySet()) {
                 String repoName = entry.getKey();
-                String commitSha = entry.getValue();
-                if (firstCommit == null) firstCommit = commitSha;
                 RepoSandboxService.RepoWorkspace ws = sandbox.repos().get(repoName);
 
-                String diff = repoSandboxService.diffAgainstBase(ws);
-                List<String> changedFiles = repoSandboxService.changedFiles(ws);
                 String prTitle = "[" + ticketCode + "] " + truncateOneLine(run.getSummary(), 90);
                 String prBody = "## Automated AI Fix for " + ticketCode + "\n\n"
                         + "**Summary:** " + run.getSummary() + "\n\n"
@@ -528,19 +573,14 @@ public class TicketAiOrchestratorService {
                 PullRequestAdapter.PullRequestDetails pr = pullRequestAdapter.openPullRequest(
                         repoName, branchName, ws.defaultBranch(), prTitle, prBody, true);
 
-                patchProposalService.recordRepositoryPatch(
-                        run.getId(),
-                        repoName,
-                        branchName,
-                        ws.baseSha(),
-                        commitSha,
-                        diff,
-                        changedFiles,
-                        plan.explanation() != null ? plan.explanation() : run.getSummary(),
-                        pr.pullNumber(),
-                        pr.pullRequestUrl(),
-                        pr.status()
-                );
+                TicketAiPatch patch = savedPatches.get(repoName);
+                if (patch != null) {
+                    patch.setPullRequestNumber(pr.pullNumber());
+                    patch.setPullRequestUrl(pr.pullRequestUrl());
+                    patch.setPullRequestStatus(pr.status());
+                    patch.setMergeStatus("AWAITING_ADMIN_APPROVAL");
+                    patchRepository.save(patch);
+                }
 
                 String prDesc = pr.pullRequestUrl() != null ? pr.pullRequestUrl() : (repoName + ":" + branchName);
                 prSummaries.add(prDesc);

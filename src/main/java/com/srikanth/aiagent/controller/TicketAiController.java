@@ -45,6 +45,10 @@ public class TicketAiController {
 
     @GetMapping("/api/health")
     public Map<String, Object> health() {
+        boolean ghReady = pullRequestAdapter.isGitHubConfigured();
+        String testMode = sandboxEnabled
+                ? "LOCAL_AND_GITHUB_CI"
+                : (ghReady ? "GITHUB_ACTIONS_CI" : "DISABLED");
         return Map.of(
                 "status", "UP",
                 "service", "ai-ticket-agent",
@@ -52,8 +56,9 @@ public class TicketAiController {
                 "aiProvider", aiProvider,
                 "llmConfigured", geminiProvider.isConfigured(),
                 "sandboxEnabled", sandboxEnabled,
-                "githubConfigured", pullRequestAdapter.isGitHubConfigured(),
-                "workspaceConfigured", workspaceBase != null && !workspaceBase.isBlank(),
+                "githubConfigured", ghReady,
+                "testMode", testMode,
+                "workspaceConfigured", (workspaceBase != null && !workspaceBase.isBlank()) || ghReady,
                 "timestamp", Instant.now().toString()
         );
     }
