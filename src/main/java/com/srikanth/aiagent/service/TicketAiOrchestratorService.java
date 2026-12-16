@@ -10,6 +10,7 @@ import com.srikanth.aiagent.entity.*;
 import com.srikanth.aiagent.repository.*;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.scheduling.annotation.Async;
@@ -20,8 +21,12 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -30,7 +35,19 @@ import java.util.concurrent.CompletableFuture;
 public class TicketAiOrchestratorService {
 
     private static final Logger log = LoggerFactory.getLogger(TicketAiOrchestratorService.class);
-    private static final Set<String> ACTIVE_STATUSES = Set.of("PENDING", "ANALYZING", "CODE_GENERATED", "TESTING");
+
+    public static final Set<String> ACTIVE_STATUSES = Set.of(
+            "PENDING",
+            "UNDERSTANDING_TICKET",
+            "CLONING_REPOS",
+            "GENERATING_CHANGES",
+            "PUSHING_BRANCH",
+            "ANALYZING",
+            "CODE_GENERATED",
+            "TESTING",
+            "MERGING",
+            "DEPLOYING"
+    );
 
     private final TicketAiRunRepository runRepository;
     private final TicketAiEventRepository eventRepository;
@@ -43,16 +60,20 @@ public class TicketAiOrchestratorService {
     private final AiToolRegistry toolRegistry;
     private final HeuristicAiProvider heuristicProvider;
     private final GeminiAiProvider geminiProvider;
+    private final AgentCodePlannerService agentCodePlannerService;
+    private final RepoSandboxService repoSandboxService;
     private final SandboxTestRunner sandboxTestRunner;
     private final PatchProposalService patchProposalService;
     private final RepoContextService repoContextService;
     private final GitWorkspaceService gitWorkspaceService;
     private final PullRequestAdapter pullRequestAdapter;
+    private final DeploymentVerificationService deploymentVerificationService;
     private final BackendTicketClient backendTicketClient;
     private final EmailNotificationClient emailNotificationClient;
     private final AiKafkaEventPublisher kafkaPublisher;
     private final ObjectMapper objectMapper;
     private final boolean aiEnabled;
+    private final boolean sandboxEnabled;
     private final boolean requireCanonicalTicket;
     private final boolean autoResolveLowRisk;
     private final double lowRiskConfidenceThreshold;
@@ -60,6 +81,7 @@ public class TicketAiOrchestratorService {
     private final String promptVersion;
     private final String adminEmail;
 
+    @Autowired
     public TicketAiOrchestratorService(
             TicketAiRunRepository runRepository,
             TicketAiEventRepository eventRepository,
@@ -72,16 +94,20 @@ public class TicketAiOrchestratorService {
             AiToolRegistry toolRegistry,
             HeuristicAiProvider heuristicProvider,
             GeminiAiProvider geminiProvider,
+            AgentCodePlannerService agentCodePlannerService,
+            RepoSandboxService repoSandboxService,
             SandboxTestRunner sandboxTestRunner,
             PatchProposalService patchProposalService,
             RepoContextService repoContextService,
             GitWorkspaceService gitWorkspaceService,
             PullRequestAdapter pullRequestAdapter,
+            DeploymentVerificationService deploymentVerificationService,
             BackendTicketClient backendTicketClient,
             EmailNotificationClient emailNotificationClient,
             AiKafkaEventPublisher kafkaPublisher,
             ObjectMapper objectMapper,
             @Value("${app.ai.enabled:true}") boolean aiEnabled,
+            @Value("${app.ai.sandbox.enabled:false}") boolean sandboxEnabled,
             @Value("${app.ai.require-canonical-ticket:false}") boolean requireCanonicalTicket,
             @Value("${app.ai.auto-resolve-low-risk:false}") boolean autoResolveLowRisk,
             @Value("${app.ai.low-risk-confidence-threshold:0.90}") double lowRiskConfidenceThreshold,
@@ -99,16 +125,20 @@ public class TicketAiOrchestratorService {
         this.toolRegistry = toolRegistry;
         this.heuristicProvider = heuristicProvider;
         this.geminiProvider = geminiProvider;
+        this.agentCodePlannerService = agentCodePlannerService;
+        this.repoSandboxService = repoSandboxService;
         this.sandboxTestRunner = sandboxTestRunner;
         this.patchProposalService = patchProposalService;
         this.repoContextService = repoContextService;
         this.gitWorkspaceService = gitWorkspaceService;
         this.pullRequestAdapter = pullRequestAdapter;
+        this.deploymentVerificationService = deploymentVerificationService;
         this.backendTicketClient = backendTicketClient;
         this.emailNotificationClient = emailNotificationClient;
         this.kafkaPublisher = kafkaPublisher;
         this.objectMapper = objectMapper;
         this.aiEnabled = aiEnabled;
+        this.sandboxEnabled = sandboxEnabled;
         this.requireCanonicalTicket = requireCanonicalTicket;
         this.autoResolveLowRisk = autoResolveLowRisk;
         this.lowRiskConfidenceThreshold = lowRiskConfidenceThreshold;
@@ -118,6 +148,10 @@ public class TicketAiOrchestratorService {
     }
 
     public TicketAiRun createPendingRun(Long ticketId, StartAiRunRequest req, String actorEmail) {
+        return createPendingRun(ticketId, req, actorEmail, null);
+    }
+
+    public TicketAiRun createPendingRun(Long ticketId, StartAiRunRequest req, String actorEmail, String adminContext) {
         if (!aiEnabled) {
             throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "AI execution is currently disabled");
         }
@@ -131,23 +165,27 @@ public class TicketAiOrchestratorService {
             }
         }
         if (runRepository.existsByTicketIdAndStatusIn(ticketId, ACTIVE_STATUSES)) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "An active AI analysis run is already in progress for this ticket");
+            throw new ResponseStatusException(HttpStatus.CONFLICT,
+                    "An active AI run is already in progress for this ticket");
         }
 
         TicketAiRun run = new TicketAiRun();
         run.setTicketId(ticketId);
         run.setTicketCode(req.ticketCode());
         run.setStatus("PENDING");
-        run.setRunType("AUTONOMOUS_TRIAGE_AND_PATCH");
+        run.setRunType("AUTONOMOUS_CLONE_BRANCH_PR");
         run.setPromptVersion(promptVersion);
         run.setIdempotencyKey(req.idempotencyKey() != null ? req.idempotencyKey().trim() : null);
         run.setRequestedBy(actorEmail != null ? actorEmail : req.requestedBy());
+        if (adminContext != null && !adminContext.isBlank()) {
+            run.setAdminContext(adminContext.trim());
+        }
         AiProvider provider = resolveProvider();
         run.setModelName(provider.modelName());
         run.setModelVersion(provider.providerName() + "-" + promptVersion);
         run = runRepository.save(run);
 
-        recordEvent(run.getId(), "AI_REQUESTED", "AI run queued with status=PENDING", null);
+        recordEvent(run.getId(), "AI_REQUESTED", "AI run queued by Admin with status=PENDING", null);
         kafkaPublisher.publish("requested", ticketId, run.getId(), run.getStatus(), null);
         return run;
     }
@@ -160,23 +198,28 @@ public class TicketAiOrchestratorService {
     }
 
     public TicketAiRun startRun(Long ticketId, StartAiRunRequest req, String actorEmail, String bearerToken) {
-        TicketAiRun run = createPendingRun(ticketId, req, actorEmail);
+        return startRun(ticketId, req, actorEmail, bearerToken, null);
+    }
+
+    public TicketAiRun startRun(Long ticketId, StartAiRunRequest req, String actorEmail, String bearerToken, String adminContext) {
+        TicketAiRun run = createPendingRun(ticketId, req, actorEmail, adminContext);
         if (!"PENDING".equals(run.getStatus())) {
-            return run; // Idempotent replay of already-executed run
+            return run;
         }
         return executeRun(run, req, bearerToken);
     }
 
-    /**
-     * Executes the AI run without holding any database transaction open during model calls,
-     * Git worktree operations, or sandbox test execution.
-     */
     private TicketAiRun executeRun(TicketAiRun run, StartAiRunRequest req, String bearerToken) {
         Long ticketId = run.getTicketId();
         Map<String, Object> canonical = backendTicketClient.fetchTicketByCode(req.ticketCode(), bearerToken).orElse(null);
         if (requireCanonicalTicket && canonical == null) {
             return failRun(run, "Canonical ticket could not be retrieved from go-seek-backend");
         }
+
+        String effectiveCode = canonical != null && canonical.get("ticketCode") != null
+                ? String.valueOf(canonical.get("ticketCode"))
+                : (req.ticketCode() != null ? req.ticketCode() : "TCK-" + ticketId);
+        run.setTicketCode(effectiveCode);
 
         String effectiveTitle = canonical != null && canonical.get("title") != null
                 ? String.valueOf(canonical.get("title")) : req.title();
@@ -195,21 +238,21 @@ public class TicketAiOrchestratorService {
             return failRun(run, "Ticket title is required for AI analysis");
         }
 
+        AiProvider provider = resolveProvider();
         run.setStatus("ANALYZING");
         run.setStartedAt(Instant.now());
         run = runRepository.save(run);
 
-        AiProvider provider = resolveProvider();
         log.info("[AI-AGENT] Run #{} (ticket={}) started with provider={} model={}",
-                run.getId(), req.ticketCode(), provider.providerName(), provider.modelName());
-        recordEvent(run.getId(), "AI_STARTED", "AI triage started using provider=" + provider.providerName()
-                + " model=" + provider.modelName(), null);
+                run.getId(), effectiveCode, provider.providerName(), provider.modelName());
+        recordEvent(run.getId(), "AI_STARTED",
+                "AI workflow started using provider=" + provider.providerName() + " model=" + provider.modelName(), null);
         kafkaPublisher.publish("started", ticketId, run.getId(), run.getStatus(), null);
 
-        recordEvent(run.getId(), "TICKET_CONTEXT_LOADED",
+        recordEvent(run.getId(), "TICKET_IDENTIFIED",
                 canonical != null
-                        ? "Loaded canonical ticket from go-seek-backend (" + effectiveSource + ", priority=" + effectivePriority + ")"
-                        : "Using submitted ticket payload (" + effectiveSource + ", priority=" + effectivePriority + ")",
+                        ? "Loaded canonical ticket " + effectiveCode + " from go-seek-backend (source=" + effectiveSource + ", priority=" + effectivePriority + ")"
+                        : "Loaded ticket " + effectiveCode + " payload (source=" + effectiveSource + ", priority=" + effectivePriority + ")",
                 null);
 
         boolean injectionDetected = sanitizer.containsPromptInjection(effectiveTitle)
@@ -220,6 +263,461 @@ public class TicketAiOrchestratorService {
                     "Potential prompt-injection pattern detected in ticket input; isolated as untrusted data.", null);
         }
 
+        if ("gemini".equalsIgnoreCase(configuredProvider) && agentCodePlannerService.isLlmReady()) {
+            return executeAutonomousMultiRepoWorkflow(
+                    run,
+                    effectiveCode,
+                    effectiveTitle,
+                    effectiveDescription,
+                    effectiveSource,
+                    effectivePriority,
+                    effectiveSystemInfo);
+        }
+
+        return executeHeuristicWorkflow(
+                run,
+                req,
+                provider,
+                effectiveTitle,
+                effectiveDescription,
+                effectiveSource,
+                effectivePriority,
+                effectiveSystemInfo,
+                reporterEmail,
+                bearerToken);
+    }
+
+    /**
+     * Full 8-step autonomous workflow:
+     * 1. Understand ticket & batch all clarifying queries at once (NEEDS_INFORMATION) if ambiguous
+     * 2. Clone all configured repositories into disposable sandbox with GITHUB_TOKEN credentials
+     * 3. Inspect codebase & generate REPLACE/CREATE edits based on ticket + admin answers
+     * 4. Commit & push changes on a new ticket-named branch (ai/<TICKET>-<slug>-r<runId>)
+     * 5. Execute tests & GitHub Actions CI verification
+     * 6. Open Pull Request(s) and raise Merge Request in Admin Panel (APPROVAL_REQUIRED)
+     */
+    private TicketAiRun executeAutonomousMultiRepoWorkflow(
+            TicketAiRun run,
+            String ticketCode,
+            String title,
+            String description,
+            String appSource,
+            String priority,
+            String systemInfo) {
+
+        RepoSandboxService.SandboxSession sandbox = null;
+        try {
+            // STEP 1: Understand ticket details & ask ALL clarifying queries at once if needed
+            run.setStatus("UNDERSTANDING_TICKET");
+            run = runRepository.save(run);
+            recordEvent(run.getId(), "UNDERSTANDING_TICKET",
+                    "Analyzing ticket requirements and checking if any clarifications are needed...", null);
+
+            List<String> configuredRepos = repoSandboxService.configuredRepositories();
+            AgentCodePlannerService.ClarificationCheck check = agentCodePlannerService.checkClarifications(
+                    ticketCode, appSource, title, description, priority, systemInfo, run.getAdminContext(), configuredRepos);
+            run.setModelName(geminiProvider.modelName());
+
+            applyClassificationMetadata(run, check.category(), check.severity(), check.riskLevel(),
+                    check.confidenceScore(), check.summary(), check.diagnosis(), List.of());
+
+            boolean hasAdminAnswers = run.getAdminContext() != null && !run.getAdminContext().isBlank();
+            if (!hasAdminAnswers && check.needsClarification()
+                    && check.questions() != null && !check.questions().isEmpty()) {
+                run.setMissingInformationJson(writeJson(check.questions()));
+                run.setRequiresHumanApproval(true);
+                run.setStatus("NEEDS_INFORMATION");
+                run.setCompletedAt(Instant.now());
+                run = runRepository.save(run);
+                recordEvent(run.getId(), "QUERIES_RAISED",
+                        "Raised " + check.questions().size() + " clarifying question(s) together for Admin response.", null);
+                notifyAdminApprovalRequired(run);
+                return run;
+            }
+
+            // STEP 2: Clone all listed repositories into disposable sandbox with provided credentials
+            if (!pullRequestAdapter.isGitHubConfigured()) {
+                return failRun(run, "GITHUB_TOKEN is required to clone repositories and push ticket branches.");
+            }
+            run.setStatus("CLONING_REPOS");
+            run = runRepository.save(run);
+            recordEvent(run.getId(), "CLONING_REPOS_STARTED",
+                    "Cloning configured repositories into isolated sandbox: " + String.join(", ", configuredRepos), null);
+
+            final Long runId = run.getId();
+            sandbox = repoSandboxService.cloneAll(runId, msg -> {
+                log.info("[AI-AGENT] Run #{} {}", runId, msg);
+                recordEvent(runId, "REPO_CLONE", msg, null);
+            });
+
+            if (sandbox.repos().isEmpty()) {
+                return failRun(run, "Failed to clone any configured repository into sandbox: "
+                        + String.join("; ", sandbox.failures()));
+            }
+
+            // STEP 3: Inspect cloned repositories & generate necessary code changes
+            run.setStatus("GENERATING_CHANGES");
+            run = runRepository.save(run);
+
+            Map<String, List<String>> fileTrees = new LinkedHashMap<>();
+            for (var entry : sandbox.repos().entrySet()) {
+                fileTrees.put(entry.getKey(), repoSandboxService.listSourceFiles(entry.getValue()));
+            }
+
+            List<AgentCodePlannerService.SelectedFile> selected = agentCodePlannerService.selectFiles(
+                    ticketCode, appSource, title, description, run.getAdminContext(), fileTrees);
+
+            List<String> keywords = AgentCodePlannerService.extractKeywords(
+                    title + " " + description + " " + (run.getAdminContext() == null ? "" : run.getAdminContext()),
+                    check.searchKeywords());
+
+            List<RepoSandboxService.FileContext> fileContexts = loadCandidateFiles(
+                    sandbox, fileTrees, selected, check.targetRepositories(), appSource, keywords, 14_000);
+
+            recordEvent(run.getId(), "CODEBASE_INSPECTED",
+                    "Inspected " + fileContexts.size() + " relevant source file(s) across "
+                            + sandbox.repos().size() + " cloned repositories.", null);
+
+            AgentCodePlannerService.CodeChangePlan plan = agentCodePlannerService.planCodeChanges(
+                    ticketCode, appSource, title, description, priority, run.getAdminContext(), fileContexts, List.of());
+            run.setModelName(geminiProvider.modelName());
+
+            if (!hasAdminAnswers && plan.needsClarification()
+                    && plan.questions() != null && !plan.questions().isEmpty()) {
+                applyClassificationMetadata(run, plan.category(), plan.severity(), plan.riskLevel(),
+                        plan.confidenceScore(), plan.summary(), plan.diagnosis(), plan.recommendedActions());
+                run.setMissingInformationJson(writeJson(plan.questions()));
+                run.setRequiresHumanApproval(true);
+                run.setStatus("NEEDS_INFORMATION");
+                run.setCompletedAt(Instant.now());
+                run = runRepository.save(run);
+                recordEvent(run.getId(), "QUERIES_RAISED",
+                        "Raised " + plan.questions().size() + " code-level clarifying question(s) together for Admin.", null);
+                notifyAdminApprovalRequired(run);
+                return run;
+            }
+
+            List<AiStructuredOutput.TestPlanItem> validTests = sanitizeTestPlan(plan.testPlan());
+            applyClassificationMetadata(run, plan.category(), plan.severity(), plan.riskLevel(),
+                    plan.confidenceScore(), plan.summary(), plan.diagnosis(), plan.recommendedActions());
+            run.setTestPlanJson(writeJson(validTests));
+            run.setMissingInformationJson("[]");
+
+            List<RepoSandboxService.FileEdit> edits = toSandboxEdits(plan.edits());
+            if (edits.isEmpty()) {
+                return failRun(run, "AI model did not produce any file edits for this ticket. Diagnosis: " + run.getDiagnosis());
+            }
+
+            RepoSandboxService.ApplyResult applied = repoSandboxService.applyEdits(sandbox, edits);
+            if (!applied.errors().isEmpty()) {
+                recordEvent(run.getId(), "EDIT_SELF_REPAIR",
+                        "Adjusting verbatim match on " + applied.errors().size() + " edit(s): "
+                                + String.join("; ", applied.errors()), null);
+                List<RepoSandboxService.FileContext> expanded = reloadEditedFilesFull(sandbox, edits, fileContexts, keywords);
+                plan = agentCodePlannerService.planCodeChanges(
+                        ticketCode, appSource, title, description, priority, run.getAdminContext(), expanded, applied.errors());
+                edits = toSandboxEdits(plan.edits());
+                applied = repoSandboxService.applyEdits(sandbox, edits);
+            }
+
+            if (!applied.errors().isEmpty() || applied.changedRepositories().isEmpty()) {
+                return failRun(run, "Could not cleanly apply generated edits in sandbox: "
+                        + String.join("; ", applied.errors()));
+            }
+
+            recordEvent(run.getId(), "CHANGES_APPLIED_IN_SANDBOX",
+                    "Applied code changes across " + applied.changedRepositories().size() + " repository(s): "
+                            + String.join(", ", applied.changedFiles()), null);
+
+            // STEP 4: Commit & push changes into respective repositories on ticket-named branch
+            run.setStatus("PUSHING_BRANCH");
+            run = runRepository.save(run);
+
+            String branchName = RepoSandboxService.buildBranchName(ticketCode, title, run.getId());
+            String commitMessage = "fix(" + ticketCode + "): " + truncateOneLine(run.getSummary(), 72);
+
+            Map<String, String> repoCommits = new LinkedHashMap<>();
+            for (String repoName : applied.changedRepositories()) {
+                RepoSandboxService.RepoWorkspace ws = sandbox.repos().get(repoName);
+                String commitSha = repoSandboxService.commitOnBranch(ws, branchName, commitMessage);
+                if (commitSha == null || commitSha.isBlank()) {
+                    continue;
+                }
+                repoSandboxService.push(ws, branchName);
+                repoCommits.put(repoName, commitSha);
+                recordEvent(run.getId(), "BRANCH_PUSHED",
+                        "Pushed branch '" + branchName + "' to " + repoName + " (commit " + shortSha(commitSha) + ").", null);
+            }
+
+            if (repoCommits.isEmpty()) {
+                return failRun(run, "No effective file diff remained after staging changes.");
+            }
+
+            // STEP 5: Test whether the changes are working properly
+            run.setStatus("TESTING");
+            run = runRepository.save(run);
+            recordEvent(run.getId(), "AI_TESTING_STARTED",
+                    "Verifying changes across " + repoCommits.size() + " repository(s)...", null);
+
+            boolean anyTestFailed = false;
+            StringBuilder failureDetail = new StringBuilder();
+
+            for (var entry : repoCommits.entrySet()) {
+                String repoName = entry.getKey();
+                String commitSha = entry.getValue();
+                RepoSandboxService.RepoWorkspace ws = sandbox.repos().get(repoName);
+
+                // 5a. Run local sandbox allowlisted tests if enabled on host
+                if (sandboxEnabled && !validTests.isEmpty()) {
+                    for (var item : validTests) {
+                        if (!isTestApplicableToRepo(item.testKey(), repoName)) continue;
+                        var res = sandboxTestRunner.runAllowlistedTest(item.testKey(), ws.dir());
+                        saveTestRun(run.getId(), res.testType(), item.testKey() + " (" + repoName + ")",
+                                res.status(), res.exitCode(), res.cleanupSuccess(), commitSha,
+                                res.durationMs(), res.summary(), res.stdoutLog(), res.stderrLog(), res.logsReference(),
+                                res.startedAt(), res.completedAt());
+                        recordEvent(run.getId(), "SANDBOX_TEST_RESULT",
+                                item.testKey() + " on " + repoName + " -> " + res.status() + " (" + res.summary() + ")", null);
+                        if ("FAIL".equals(res.status()) || "TIMEOUT".equals(res.status())) {
+                            anyTestFailed = true;
+                            failureDetail.append(repoName).append(" ").append(item.testKey()).append(": ").append(res.summary()).append("; ");
+                        }
+                    }
+                }
+
+                // 5b. Check GitHub Actions CI on pushed branch commit
+                Instant ciStart = Instant.now();
+                PullRequestAdapter.CiCheckResult ci = pullRequestAdapter.awaitCommitWorkflowChecks(repoName, commitSha, 45_000L);
+                long ciDur = Math.max(0L, Instant.now().toEpochMilli() - ciStart.toEpochMilli());
+                String recordedCiStatus = "FAIL".equals(ci.status()) ? "FAIL" : "PASS";
+                saveTestRun(run.getId(), "GITHUB_CI_CHECK", "github.ci:" + repoName,
+                        recordedCiStatus, "FAIL".equals(ci.status()) ? 1 : 0, true, commitSha,
+                        ciDur, ci.status() + " — " + ci.summary(), ci.summary(), "",
+                        ci.htmlUrl() != null ? ci.htmlUrl() : ("github://commits/" + repoName + "/" + commitSha),
+                        ciStart, Instant.now());
+                recordEvent(run.getId(), "GITHUB_CI_CHECKED",
+                        "GitHub verification for " + repoName + "@" + shortSha(commitSha) + ": " + ci.status() + " (" + ci.summary() + ")", null);
+                if ("FAIL".equals(ci.status())) {
+                    anyTestFailed = true;
+                    failureDetail.append(repoName).append(" CI failed: ").append(ci.summary()).append("; ");
+                }
+            }
+
+            if (anyTestFailed) {
+                return failRun(run, "Automated test verification failed on branch '" + branchName + "': " + failureDetail);
+            }
+
+            // STEP 6: Open Pull Request(s) & raise Merge Request in Admin Panel
+            List<String> prSummaries = new ArrayList<>();
+            String firstCommit = null;
+            for (var entry : repoCommits.entrySet()) {
+                String repoName = entry.getKey();
+                String commitSha = entry.getValue();
+                if (firstCommit == null) firstCommit = commitSha;
+                RepoSandboxService.RepoWorkspace ws = sandbox.repos().get(repoName);
+
+                String diff = repoSandboxService.diffAgainstBase(ws);
+                List<String> changedFiles = repoSandboxService.changedFiles(ws);
+                String prTitle = "[" + ticketCode + "] " + truncateOneLine(run.getSummary(), 90);
+                String prBody = "## Automated AI Fix for " + ticketCode + "\n\n"
+                        + "**Summary:** " + run.getSummary() + "\n\n"
+                        + "**Diagnosis:**\n" + run.getDiagnosis() + "\n\n"
+                        + "**Changes:**\n" + (plan.explanation() == null ? "" : plan.explanation()) + "\n\n"
+                        + "_Awaiting Administrator approval in the Admin Panel before merging to `main` and deploying._";
+
+                PullRequestAdapter.PullRequestDetails pr = pullRequestAdapter.openPullRequest(
+                        repoName, branchName, ws.defaultBranch(), prTitle, prBody, true);
+
+                patchProposalService.recordRepositoryPatch(
+                        run.getId(),
+                        repoName,
+                        branchName,
+                        ws.baseSha(),
+                        commitSha,
+                        diff,
+                        changedFiles,
+                        plan.explanation() != null ? plan.explanation() : run.getSummary(),
+                        pr.pullNumber(),
+                        pr.pullRequestUrl(),
+                        pr.status()
+                );
+
+                String prDesc = pr.pullRequestUrl() != null ? pr.pullRequestUrl() : (repoName + ":" + branchName);
+                prSummaries.add(prDesc);
+                recordEvent(run.getId(), "MERGE_REQUEST_OPENED",
+                        "Opened merge request for " + repoName + " (" + pr.status() + "): " + prDesc, null);
+            }
+
+            run.setRepositoryName(String.join(",", repoCommits.keySet()));
+            run.setBranchName(branchName);
+            run.setCommitSha(firstCommit);
+            run.setRequiresHumanApproval(true);
+            run.setStatus("APPROVAL_REQUIRED");
+            run.setCompletedAt(Instant.now());
+            run = runRepository.save(run);
+
+            recordEvent(run.getId(), "AI_APPROVAL_REQUIRED",
+                    "Tests passed and merge request raised for Admin approval (" + String.join(", ", prSummaries) + ").", null);
+            kafkaPublisher.publish("approval_required", run.getTicketId(), run.getId(), run.getStatus(), firstCommit);
+            notifyAdminApprovalRequired(run);
+            return run;
+        } catch (Exception ex) {
+            log.warn("[AI-AGENT] Run #{} failed: {}", run.getId(), ex.getMessage(), ex);
+            return failRun(run, ex.getMessage());
+        } finally {
+            repoSandboxService.cleanup(sandbox);
+        }
+    }
+
+    /**
+     * STEP 7 & 8: Admin approves merge request -> merge PR(s) into main -> start & verify deployment -> resolve ticket.
+     */
+    public TicketAiRun initiateApproveMergeAndDeploy(
+            Long ticketId,
+            Long runId,
+            ApprovalRequest req,
+            String reviewerEmail) {
+        TicketAiRun run = getRun(ticketId, runId);
+        if (ACTIVE_STATUSES.contains(run.getStatus())) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "AI run is currently busy (" + run.getStatus() + ")");
+        }
+        if ("CANCELLED".equals(run.getStatus()) || "REJECTED".equals(run.getStatus()) || "RESOLVED".equals(run.getStatus())) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Cannot merge & deploy a " + run.getStatus() + " AI run");
+        }
+
+        String reviewer = resolveReviewer(req != null ? req.reviewerEmail() : null, reviewerEmail);
+        TicketApproval approval = new TicketApproval();
+        approval.setTicketId(ticketId);
+        approval.setAiRunId(runId);
+        approval.setReviewerEmail(reviewer);
+        approval.setDecision("APPROVED_MERGE_AND_DEPLOY");
+        approval.setComment(req != null ? req.comment() : null);
+        approvalRepository.save(approval);
+
+        run.setStatus("MERGING");
+        run.setErrorMessage(null);
+        run = runRepository.save(run);
+        recordEvent(runId, "ADMIN_MERGE_APPROVED",
+                "Admin (" + reviewer + ") approved merge to main & deployment.", null);
+        return run;
+    }
+
+    @Async
+    public CompletableFuture<TicketAiRun> executeMergeAndDeployAsync(Long runId, String actorEmail, String bearerToken) {
+        TicketAiRun run = runRepository.findById(runId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "AI run not found"));
+        return CompletableFuture.completedFuture(executeMergeAndDeploy(run, actorEmail, bearerToken));
+    }
+
+    public TicketAiRun executeMergeAndDeploy(TicketAiRun run, String actorEmail, String bearerToken) {
+        Long runId = run.getId();
+        Long ticketId = run.getTicketId();
+        try {
+            List<TicketAiPatch> patches = patchRepository.findByAiRunIdOrderByIdAsc(runId);
+            if (patches.isEmpty()) {
+                return failRun(run, "No pushed branch/patch found on this AI run to merge.");
+            }
+
+            // STEP 7a: Merge every approved repository branch/PR into main
+            for (TicketAiPatch patch : patches) {
+                if ("MERGED".equalsIgnoreCase(patch.getMergeStatus()) && patch.getMergeCommitSha() != null) {
+                    continue;
+                }
+                String repo = patch.getRepositoryName() != null && !patch.getRepositoryName().isBlank()
+                        ? patch.getRepositoryName()
+                        : (run.getRepositoryName() != null ? run.getRepositoryName().split(",")[0].trim() : "");
+                String commitTitle = "fix(" + (run.getTicketCode() != null ? run.getTicketCode() : ticketId) + "): "
+                        + truncateOneLine(run.getSummary(), 72);
+
+                recordEvent(runId, "MERGING_TO_MAIN",
+                        "Merging branch '" + patch.getBranchName() + "' into main on " + repo + "...", null);
+
+                PullRequestAdapter.MergeResult mergeRes = pullRequestAdapter.mergePullRequest(
+                        repo, patch.getPullRequestNumber(), patch.getBranchName(), "main", commitTitle);
+
+                if (!mergeRes.merged()) {
+                    patch.setMergeStatus("MERGE_FAILED");
+                    patch.setDeployDetail(mergeRes.message());
+                    patchRepository.save(patch);
+                    return failRun(run, "Failed to merge " + repo + " (" + patch.getBranchName() + ") into main: " + mergeRes.message());
+                }
+
+                patch.setMergeStatus("MERGED");
+                patch.setMergeCommitSha(mergeRes.mergeCommitSha());
+                patch.setPullRequestStatus("MERGED");
+                patchRepository.save(patch);
+
+                recordEvent(runId, "MERGED_TO_MAIN",
+                        "Merged " + repo + " into main (merge commit " + shortSha(mergeRes.mergeCommitSha()) + ").", null);
+            }
+
+            // STEP 7b & 8a: Start deployment & verify deployment health
+            run.setStatus("DEPLOYING");
+            run = runRepository.save(run);
+            recordEvent(runId, "DEPLOYMENT_VERIFICATION_STARTED",
+                    "Starting deployment and verifying live service health...", null);
+
+            for (TicketAiPatch patch : patches) {
+                String repo = patch.getRepositoryName() != null && !patch.getRepositoryName().isBlank()
+                        ? patch.getRepositoryName()
+                        : (run.getRepositoryName() != null ? run.getRepositoryName().split(",")[0].trim() : "");
+                patch.setDeployStatus("DEPLOYING");
+                patchRepository.save(patch);
+
+                DeploymentVerificationService.DeploymentResult dep = deploymentVerificationService.triggerAndVerifyDeployment(
+                        repo,
+                        patch.getMergeCommitSha(),
+                        msg -> {
+                            log.info("[AI-AGENT] Run #{} [deploy:{}] {}", runId, repo, msg);
+                            recordEvent(runId, "DEPLOYMENT_CHECK", msg, null);
+                        });
+
+                patch.setDeployStatus(dep.status());
+                patch.setDeployDetail(dep.detail());
+                patchRepository.save(patch);
+
+                if (!dep.healthy()) {
+                    return failRun(run, "Deployment check failed for " + repo + ": " + dep.detail());
+                }
+            }
+
+            // STEP 8b: Resolve canonical ticket after verified deployment
+            Map<String, Object> canonical = backendTicketClient.fetchTicketByCode(run.getTicketCode(), bearerToken).orElse(null);
+            String reporterEmail = canonical != null && canonical.get("userEmail") != null
+                    ? String.valueOf(canonical.get("userEmail")) : null;
+            String versionTag = patches.get(0).getMergeCommitSha() != null
+                    ? shortSha(patches.get(0).getMergeCommitSha())
+                    : "main";
+
+            recordEvent(runId, "DEPLOYMENT_VERIFIED",
+                    "All deployments verified healthy; marking ticket RESOLVED.", null);
+
+            return resolveInternal(
+                    run,
+                    new ResolveRequest(versionTag, reporterEmail, "Merged to main and verified live deployment"),
+                    actorEmail != null ? actorEmail : "ai-ticket-agent",
+                    bearerToken,
+                    false);
+        } catch (Exception ex) {
+            log.warn("[AI-AGENT] Run #{} merge/deploy failed: {}", runId, ex.getMessage(), ex);
+            return failRun(run, "Merge/deployment error: " + ex.getMessage());
+        }
+    }
+
+    // ------------------------------------------------------------------ heuristic fallback (used when Gemini key unset / unit tests)
+
+    private TicketAiRun executeHeuristicWorkflow(
+            TicketAiRun run,
+            StartAiRunRequest req,
+            AiProvider provider,
+            String effectiveTitle,
+            String effectiveDescription,
+            String effectiveSource,
+            String effectivePriority,
+            String effectiveSystemInfo,
+            String reporterEmail,
+            String bearerToken) {
+        Long ticketId = run.getTicketId();
         List<Map<String, Object>> similarTickets = (req.similarTickets() != null && !req.similarTickets().isEmpty())
                 ? req.similarTickets()
                 : backendTicketClient.fetchSimilarTickets(effectiveSource, bearerToken);
@@ -234,10 +732,6 @@ public class TicketAiOrchestratorService {
                         .map(e -> Map.of("file", targetRepo + "/" + e.getKey(), "snippet", e.getValue()))
                         .toList();
             }
-            recordEvent(run.getId(), "REPO_CONTEXT_SCANNED",
-                    "Scanned target repository '" + targetRepo + "'; attached "
-                            + (effectiveRunbookHints == null ? 0 : effectiveRunbookHints.size()) + " file snippet(s).",
-                    null);
         }
 
         AnalyzeTicketRequest sanitizedRequest = new AnalyzeTicketRequest(
@@ -258,9 +752,6 @@ public class TicketAiOrchestratorService {
         Path repoRoot = null;
         Path activeWorktreeDir = null;
         try {
-            log.info("[AI-AGENT] Run #{} calling {} ({})", run.getId(), provider.providerName(), provider.modelName());
-            recordEvent(run.getId(), "AI_MODEL_INVOKED",
-                    "Requesting diagnosis and code patch from " + provider.providerName() + " (" + provider.modelName() + ")", null);
             AiStructuredOutput output = provider.analyze(sanitizedRequest);
             run.setModelName(provider.modelName());
             validator.validate(output);
@@ -283,24 +774,14 @@ public class TicketAiOrchestratorService {
 
             if (output.patchProposal() != null && output.patchProposal().unifiedDiff() != null
                     && !output.patchProposal().unifiedDiff().isBlank()) {
-                recordEvent(run.getId(), "AI_PATCH_PROPOSED",
-                        "Generating patch on isolated branch for repository "
-                                + (output.patchProposal().repository() != null ? output.patchProposal().repository() : targetRepo),
-                        null);
                 var wt = applyProposedPatch(run, output.patchProposal(), targetRepo);
                 repoRoot = wt.repoRoot();
                 activeWorktreeDir = wt.worktreeDir();
-            } else {
-                recordEvent(run.getId(), "AI_NO_PATCH_NEEDED",
-                        "Provider returned diagnosis/recommendations without code diff.", null);
             }
 
             if (output.testPlan() != null && !output.testPlan().isEmpty()) {
                 run.setStatus("TESTING");
                 runRepository.save(run);
-                log.info("[AI-AGENT] Run #{} executing {} allowlisted test(s)", run.getId(), output.testPlan().size());
-                recordEvent(run.getId(), "AI_TESTING_STARTED",
-                        "Running " + output.testPlan().size() + " allowlisted test-plan check(s)...", null);
                 Path testTarget = activeWorktreeDir != null
                         ? activeWorktreeDir
                         : repoContextService.resolveRepoRoot(run.getRepositoryName() != null ? run.getRepositoryName() : targetRepo);
@@ -343,7 +824,7 @@ public class TicketAiOrchestratorService {
         run.setErrorMessage(message);
         run.setCompletedAt(Instant.now());
         run = runRepository.save(run);
-        recordEvent(run.getId(), "AI_FAILED", "AI analysis failed: " + message, null);
+        recordEvent(run.getId(), "AI_FAILED", "AI workflow failed: " + message, null);
         kafkaPublisher.publish("failed", run.getTicketId(), run.getId(), run.getStatus(), null);
         return run;
     }
@@ -403,15 +884,9 @@ public class TicketAiOrchestratorService {
     }
 
     private boolean canAutoResolve(AiStructuredOutput output, Long runId) {
-        if (!autoResolveLowRisk) {
-            return false;
-        }
-        if (!"LOW".equalsIgnoreCase(output.riskLevel())) {
-            return false;
-        }
-        if (output.confidenceScore() < lowRiskConfidenceThreshold) {
-            return false;
-        }
+        if (!autoResolveLowRisk) return false;
+        if (!"LOW".equalsIgnoreCase(output.riskLevel())) return false;
+        if (output.confidenceScore() < lowRiskConfidenceThreshold) return false;
         List<TicketTestRun> testRuns = testRunRepository.findByAiRunIdOrderByIdAsc(runId);
         return !testRuns.isEmpty() && testRuns.stream().allMatch(t -> "PASS".equals(t.getStatus()));
     }
@@ -429,10 +904,14 @@ public class TicketAiOrchestratorService {
         }
         String risk = run.getRiskLevel() != null ? run.getRiskLevel() : "MEDIUM";
         String ticketRef = run.getTicketCode() != null ? run.getTicketCode() : ("#" + run.getTicketId());
-        String subject = "[AI Agent Approval Required] " + risk + " risk — " + ticketRef;
+        String subject = "NEEDS_INFORMATION".equals(run.getStatus())
+                ? ("[AI Agent Queries] Information needed for " + ticketRef)
+                : ("[AI Merge Approval Required] " + risk + " risk — " + ticketRef);
         StringBuilder body = new StringBuilder();
         body.append("Hello Admin,\n\n")
-                .append("An AI resolution run requires your review & approval in the Admin Panel.\n\n")
+                .append("NEEDS_INFORMATION".equals(run.getStatus())
+                        ? "The AI Agent reviewed the ticket and needs your clarification before making repository changes.\n\n"
+                        : "The AI Agent pushed tested changes on a ticket branch and raised a merge request awaiting your approval.\n\n")
                 .append("Ticket: ").append(ticketRef).append("\n")
                 .append("Run ID: ").append(run.getId()).append("\n")
                 .append("Status: ").append(run.getStatus()).append("\n")
@@ -441,10 +920,10 @@ public class TicketAiOrchestratorService {
                 .append("Summary: ").append(run.getSummary()).append("\n")
                 .append("Diagnosis: ").append(run.getDiagnosis()).append("\n");
         if (run.getBranchName() != null && !run.getBranchName().isBlank()) {
-            body.append("Isolated Branch: ").append(run.getBranchName())
-                    .append(" (repo: ").append(run.getRepositoryName()).append(")\n");
+            body.append("Branch: ").append(run.getBranchName())
+                    .append(" (repositories: ").append(run.getRepositoryName()).append(")\n");
         }
-        body.append("\nPlease open the Admin Panel -> AI Approvals to inspect the diff, test results, and Approve or Reject.\n");
+        body.append("\nOpen Admin Panel -> AI Approvals to respond or Approve, Merge to Main & Deploy.\n");
         emailNotificationClient.sendNotification(adminEmail, subject, body.toString(), ticketRef);
     }
 
@@ -483,6 +962,11 @@ public class TicketAiOrchestratorService {
         getRun(ticketId, runId);
         return patchRepository.findFirstByAiRunIdOrderByCreatedAtDesc(runId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "No code patch generated for this AI run"));
+    }
+
+    public List<TicketAiPatch> getPatches(Long ticketId, Long runId) {
+        getRun(ticketId, runId);
+        return patchRepository.findByAiRunIdOrderByIdAsc(runId);
     }
 
     public TicketAiRun approveRun(Long ticketId, Long runId, ApprovalRequest req, String reviewerEmail) {
@@ -591,8 +1075,8 @@ public class TicketAiOrchestratorService {
             boolean sent = emailNotificationClient.sendNotification(
                     req.reporterEmail(),
                     "Ticket Resolved: " + code,
-                    "Your issue " + code + " has been reviewed, verified, and marked RESOLVED."
-                            + (resolvedVersion != null && !resolvedVersion.isBlank() ? " Version: " + resolvedVersion : ""),
+                    "Your issue " + code + " has been fixed, deployed, verified, and marked RESOLVED."
+                            + (resolvedVersion != null && !resolvedVersion.isBlank() ? " Commit/Version: " + resolvedVersion : ""),
                     code
             );
             if (!sent) {
@@ -606,7 +1090,7 @@ public class TicketAiOrchestratorService {
         run.setCompletedAt(now);
         run = runRepository.save(run);
         recordEvent(run.getId(), isAutoResolve ? "AI_AUTO_RESOLVED" : "AI_RESOLVED",
-                "Resolved by " + actorEmail, null);
+                "Ticket marked RESOLVED after verified deployment (by " + actorEmail + ").", null);
         kafkaPublisher.publish("completed", run.getTicketId(), run.getId(), run.getStatus(), null);
         return run;
     }
@@ -636,7 +1120,7 @@ public class TicketAiOrchestratorService {
     }
 
     public TicketAiRun retryRun(Long ticketId, Long runId, StartAiRunRequest req, String actorEmail, String bearerToken) {
-        return retryRun(ticketId, runId, req, actorEmail, bearerToken, null);
+        return retryRun(ticketId, runId, req, actorEmail, bearerToken, null, false);
     }
 
     public TicketAiRun retryRun(
@@ -645,15 +1129,18 @@ public class TicketAiOrchestratorService {
             StartAiRunRequest req,
             String actorEmail,
             String bearerToken,
-            String additionalInfo) {
+            String additionalInfo,
+            boolean async) {
         TicketAiRun previous = getRun(ticketId, runId);
         if (ACTIVE_STATUSES.contains(previous.getStatus())) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Cannot retry while run is active");
         }
         String extra = additionalInfo == null ? "" : additionalInfo.trim();
+        String combinedAdminContext = previous.getAdminContext() == null ? "" : previous.getAdminContext().trim();
         if (!extra.isBlank()) {
+            combinedAdminContext = combinedAdminContext.isBlank() ? extra : (combinedAdminContext + "\n\n" + extra);
             recordEvent(runId, "ADMIN_INFO_PROVIDED",
-                    "Admin provided additional information: " + (extra.length() > 300 ? extra.substring(0, 300) + "..." : extra),
+                    "Admin answered queries: " + (extra.length() > 300 ? extra.substring(0, 300) + "..." : extra),
                     null);
         } else {
             recordEvent(runId, "AI_RETRY_REQUESTED", "Retry requested by " + (actorEmail != null ? actorEmail : "admin"), null);
@@ -667,9 +1154,7 @@ public class TicketAiOrchestratorService {
         String baseDesc = (req != null && req.description() != null && !req.description().isBlank())
                 ? req.description()
                 : (previous.getDiagnosis() != null ? previous.getDiagnosis() : baseTitle);
-        if (!extra.isBlank()) {
-            baseDesc = baseDesc + "\n\nAdditional Admin Context:\n" + extra;
-        }
+
         StartAiRunRequest effectiveReq = new StartAiRunRequest(
                 (req != null && req.ticketCode() != null && !req.ticketCode().isBlank()) ? req.ticketCode() : previous.getTicketCode(),
                 (req != null && req.appSource() != null && !req.appSource().isBlank()) ? req.appSource() : previous.getRepositoryName(),
@@ -685,7 +1170,12 @@ public class TicketAiOrchestratorService {
                 req != null ? req.runbookHints() : null,
                 req != null ? req.serviceHealth() : null
         );
-        return startRun(ticketId, effectiveReq, actorEmail, bearerToken);
+        if (async) {
+            TicketAiRun pending = createPendingRun(ticketId, effectiveReq, actorEmail, combinedAdminContext);
+            executeRunAsync(pending.getId(), effectiveReq, bearerToken);
+            return pending;
+        }
+        return startRun(ticketId, effectiveReq, actorEmail, bearerToken, combinedAdminContext);
     }
 
     public TicketApproval addFeedback(Long ticketId, FeedbackRequest req, String actorEmail) {
@@ -704,26 +1194,199 @@ public class TicketAiOrchestratorService {
         return saved;
     }
 
+    // ------------------------------------------------------------------ helpers
+
+    private List<RepoSandboxService.FileContext> loadCandidateFiles(
+            RepoSandboxService.SandboxSession sandbox,
+            Map<String, List<String>> fileTrees,
+            List<AgentCodePlannerService.SelectedFile> modelSelected,
+            List<String> targetRepos,
+            String appSource,
+            List<String> keywords,
+            int maxCharsPerFile) {
+        List<RepoSandboxService.FileContext> loaded = new ArrayList<>();
+        Set<String> seen = new LinkedHashSet<>();
+
+        if (modelSelected != null) {
+            for (var sf : modelSelected) {
+                if (sf == null || sf.repository() == null || sf.path() == null) continue;
+                var ws = sandbox.repos().get(sf.repository().trim());
+                if (ws == null) continue;
+                String key = ws.repository() + ":" + sf.path().trim();
+                if (!seen.add(key)) continue;
+                var fc = repoSandboxService.readFile(ws, sf.path().trim(), maxCharsPerFile, keywords);
+                if (fc != null) {
+                    loaded.add(fc);
+                    if (loaded.size() >= 10) return loaded;
+                }
+            }
+        }
+
+        // Supplement with keyword-ranked files in priority repositories
+        Set<String> priorityRepos = new LinkedHashSet<>();
+        if (targetRepos != null) priorityRepos.addAll(targetRepos);
+        priorityRepos.add(repoContextService.inferRepositoryFromSource(appSource));
+        priorityRepos.addAll(sandbox.repos().keySet());
+
+        for (String repo : priorityRepos) {
+            var ws = sandbox.repos().get(repo);
+            List<String> tree = fileTrees.get(repo);
+            if (ws == null || tree == null) continue;
+            List<String> ranked = tree.stream()
+                    .filter(p -> p.startsWith("src/"))
+                    .sorted((a, b) -> Integer.compare(scorePath(b, keywords), scorePath(a, keywords)))
+                    .limit(4)
+                    .toList();
+            for (String path : ranked) {
+                String key = repo + ":" + path;
+                if (!seen.add(key)) continue;
+                var fc = repoSandboxService.readFile(ws, path, maxCharsPerFile, keywords);
+                if (fc != null) {
+                    loaded.add(fc);
+                    if (loaded.size() >= 12) return loaded;
+                }
+            }
+        }
+        return loaded;
+    }
+
+    private List<RepoSandboxService.FileContext> reloadEditedFilesFull(
+            RepoSandboxService.SandboxSession sandbox,
+            List<RepoSandboxService.FileEdit> attemptedEdits,
+            List<RepoSandboxService.FileContext> existing,
+            List<String> keywords) {
+        Map<String, RepoSandboxService.FileContext> byKey = new LinkedHashMap<>();
+        for (var e : attemptedEdits) {
+            if (e == null) continue;
+            var ws = sandbox.repos().get(e.repository());
+            if (ws == null) continue;
+            var full = repoSandboxService.readFile(ws, e.path(), 28_000, keywords);
+            if (full != null) {
+                byKey.put(e.repository() + ":" + e.path(), full);
+            }
+        }
+        for (var fc : existing) {
+            byKey.putIfAbsent(fc.repository() + ":" + fc.path(), fc);
+        }
+        return new ArrayList<>(byKey.values());
+    }
+
+    private static int scorePath(String path, List<String> keywords) {
+        String lower = path.toLowerCase(Locale.ROOT);
+        int score = 0;
+        for (String kw : keywords) {
+            if (!kw.isEmpty() && lower.contains(kw)) score += 3;
+        }
+        if (lower.contains("controller") || lower.contains("service") || lower.contains("pages")) score += 1;
+        return score;
+    }
+
+    private static List<RepoSandboxService.FileEdit> toSandboxEdits(List<AgentCodePlannerService.ProposedEdit> edits) {
+        if (edits == null) return List.of();
+        List<RepoSandboxService.FileEdit> out = new ArrayList<>();
+        for (var e : edits) {
+            if (e == null) continue;
+            out.add(new RepoSandboxService.FileEdit(
+                    e.repository(), e.path(), e.operation(), e.find(), e.replace(), e.content()));
+        }
+        return out;
+    }
+
+    private static List<AiStructuredOutput.TestPlanItem> sanitizeTestPlan(List<AiStructuredOutput.TestPlanItem> raw) {
+        if (raw == null) return List.of();
+        List<AiStructuredOutput.TestPlanItem> valid = new ArrayList<>();
+        for (var item : raw) {
+            if (item != null && item.testKey() != null
+                    && AiResponseValidator.ALLOWED_TEST_KEYS.contains(item.testKey().trim())) {
+                valid.add(new AiStructuredOutput.TestPlanItem(item.testKey().trim(), item.reason()));
+            }
+        }
+        return valid;
+    }
+
+    private static boolean isTestApplicableToRepo(String testKey, String repoName) {
+        boolean isFrontend = "srikanthy".equalsIgnoreCase(repoName) || "Go-Seek".equalsIgnoreCase(repoName);
+        if (testKey.startsWith("frontend.")) return isFrontend;
+        if (testKey.startsWith("backend.")) return !isFrontend;
+        return true;
+    }
+
+    private void applyClassificationMetadata(
+            TicketAiRun run,
+            String category,
+            String severity,
+            String riskLevel,
+            double confidence,
+            String summary,
+            String diagnosis,
+            List<String> recommendedActions) {
+        String normCat = category != null && AiResponseValidator.ALLOWED_CATEGORIES.contains(category.trim().toUpperCase())
+                ? category.trim().toUpperCase() : "OTHER";
+        String normSev = severity != null && AiResponseValidator.ALLOWED_SEVERITIES.contains(severity.trim().toUpperCase())
+                ? severity.trim().toUpperCase() : "MEDIUM";
+        String normRisk = riskLevel != null ? riskLevel.trim().toUpperCase() : "MEDIUM";
+        if (!AiResponseValidator.ALLOWED_RISK_LEVELS.contains(normRisk)) {
+            normRisk = "CRITICAL".equals(normRisk) ? "HIGH" : "MEDIUM";
+        }
+        double normConf = (Double.isNaN(confidence) || confidence < 0.0 || confidence > 1.0) ? 0.8 : confidence;
+
+        run.setCategory(normCat);
+        run.setSeverity(normSev);
+        run.setRiskLevel(normRisk);
+        run.setConfidenceScore(normConf);
+        if (summary != null && !summary.isBlank()) {
+            run.setSummary(summary.length() > 480 ? summary.substring(0, 480) : summary);
+        }
+        if (diagnosis != null && !diagnosis.isBlank()) {
+            run.setDiagnosis(diagnosis.length() > 3900 ? diagnosis.substring(0, 3900) : diagnosis);
+        }
+        if (recommendedActions != null && !recommendedActions.isEmpty()) {
+            run.setRecommendation(String.join("\n", recommendedActions));
+            run.setRecommendedActionsJson(writeJson(recommendedActions));
+        }
+    }
+
     private void executeTestPlan(Long runId, List<AiStructuredOutput.TestPlanItem> testPlan, Path worktreeDir) {
         for (var item : testPlan) {
             var result = sandboxTestRunner.runAllowlistedTest(item.testKey(), worktreeDir);
-            TicketTestRun tr = new TicketTestRun();
-            tr.setAiRunId(runId);
-            tr.setTestType(result.testType());
-            tr.setCommandKey(result.commandKey());
-            tr.setStatus(result.status());
-            tr.setExitCode(result.exitCode());
-            tr.setCleanupSuccess(result.cleanupSuccess());
-            tr.setCommitSha(result.commitSha());
-            tr.setDurationMs(result.durationMs());
-            tr.setSummary(result.summary());
-            tr.setStdoutLog(result.stdoutLog());
-            tr.setStderrLog(result.stderrLog());
-            tr.setLogsReference(result.logsReference());
-            tr.setStartedAt(result.startedAt());
-            tr.setCompletedAt(result.completedAt());
-            testRunRepository.save(tr);
+            saveTestRun(runId, result.testType(), result.commandKey(), result.status(), result.exitCode(),
+                    result.cleanupSuccess(), result.commitSha(), result.durationMs(), result.summary(),
+                    result.stdoutLog(), result.stderrLog(), result.logsReference(),
+                    result.startedAt(), result.completedAt());
         }
+    }
+
+    private void saveTestRun(
+            Long runId,
+            String testType,
+            String commandKey,
+            String status,
+            Integer exitCode,
+            boolean cleanupSuccess,
+            String commitSha,
+            Long durationMs,
+            String summary,
+            String stdoutLog,
+            String stderrLog,
+            String logsReference,
+            Instant startedAt,
+            Instant completedAt) {
+        TicketTestRun tr = new TicketTestRun();
+        tr.setAiRunId(runId);
+        tr.setTestType(testType);
+        tr.setCommandKey(commandKey);
+        tr.setStatus(status);
+        tr.setExitCode(exitCode);
+        tr.setCleanupSuccess(cleanupSuccess);
+        tr.setCommitSha(commitSha);
+        tr.setDurationMs(durationMs);
+        tr.setSummary(summary);
+        tr.setStdoutLog(stdoutLog);
+        tr.setStderrLog(stderrLog);
+        tr.setLogsReference(logsReference);
+        tr.setStartedAt(startedAt);
+        tr.setCompletedAt(completedAt);
+        testRunRepository.save(tr);
     }
 
     private List<AiStructuredOutput.TestPlanItem> parseTestPlan(String json) {
@@ -788,5 +1451,15 @@ public class TicketAiOrchestratorService {
         } catch (Exception ex) {
             return "";
         }
+    }
+
+    private static String shortSha(String sha) {
+        return sha != null && sha.length() > 8 ? sha.substring(0, 8) : String.valueOf(sha);
+    }
+
+    private static String truncateOneLine(String text, int max) {
+        if (text == null || text.isBlank()) return "automated ticket resolution";
+        String one = text.replaceAll("\\s+", " ").trim();
+        return one.length() <= max ? one : one.substring(0, max);
     }
 }

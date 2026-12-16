@@ -129,13 +129,21 @@ public class TicketAiController {
         TicketAiPatch patch = orchestrator.getPatch(ticketId, runId);
         return Map.of(
                 "aiRunId", runId,
+                "repositoryName", patch.getRepositoryName() == null ? "" : patch.getRepositoryName(),
                 "branchName", patch.getBranchName(),
                 "commitSha", patch.getCommitSha() == null ? "" : patch.getCommitSha(),
                 "patchChecksum", patch.getPatchChecksum(),
                 "scopeValidated", patch.isScopeValidated(),
+                "pullRequestUrl", patch.getPullRequestUrl() == null ? "" : patch.getPullRequestUrl(),
+                "pullRequestStatus", patch.getPullRequestStatus() == null ? "PROPOSED_LOCAL" : patch.getPullRequestStatus(),
                 "diffContent", patch.getDiffContent(),
                 "explanation", patch.getExplanation() == null ? "" : patch.getExplanation()
         );
+    }
+
+    @GetMapping("/api/tickets/{ticketId}/ai/runs/{runId}/patches")
+    public List<TicketAiPatch> getPatches(@PathVariable Long ticketId, @PathVariable Long runId) {
+        return orchestrator.getPatches(ticketId, runId);
     }
 
     @GetMapping("/api/tickets/{ticketId}/ai/runs/{runId}/pull-request")
@@ -156,6 +164,24 @@ public class TicketAiController {
             @RequestBody(required = false) ApprovalRequest request,
             Authentication authentication) {
         return orchestrator.approveRun(ticketId, runId, request, actor(authentication));
+    }
+
+    @PostMapping("/api/tickets/{ticketId}/ai/runs/{runId}/approve-and-deploy")
+    public ResponseEntity<TicketAiRun> approveMergeAndDeploy(
+            @PathVariable Long ticketId,
+            @PathVariable Long runId,
+            @RequestParam(defaultValue = "true") boolean async,
+            @RequestBody(required = false) ApprovalRequest request,
+            @RequestHeader(value = "Authorization", required = false) String bearerToken,
+            Authentication authentication) {
+        String reviewer = actor(authentication);
+        TicketAiRun started = orchestrator.initiateApproveMergeAndDeploy(ticketId, runId, request, reviewer);
+        if (async) {
+            orchestrator.executeMergeAndDeployAsync(started.getId(), reviewer, bearerToken);
+            return ResponseEntity.status(HttpStatus.ACCEPTED).body(started);
+        }
+        TicketAiRun completed = orchestrator.executeMergeAndDeploy(started, reviewer, bearerToken);
+        return ResponseEntity.ok(completed);
     }
 
     @PostMapping("/api/tickets/{ticketId}/ai/runs/{runId}/reject")
@@ -200,6 +226,7 @@ public class TicketAiController {
     public TicketAiRun retryRun(
             @PathVariable Long ticketId,
             @PathVariable Long runId,
+            @RequestParam(defaultValue = "false") boolean async,
             @RequestBody(required = false) Map<String, Object> body,
             @RequestHeader(value = "Authorization", required = false) String bearerToken,
             Authentication authentication) {
@@ -222,7 +249,7 @@ public class TicketAiController {
                     null
             );
         }
-        return orchestrator.retryRun(ticketId, runId, req, actor(authentication), bearerToken, additionalInfo);
+        return orchestrator.retryRun(ticketId, runId, req, actor(authentication), bearerToken, additionalInfo, async);
     }
 
     @PostMapping("/api/tickets/{ticketId}/ai/runs/{runId}/cancel")

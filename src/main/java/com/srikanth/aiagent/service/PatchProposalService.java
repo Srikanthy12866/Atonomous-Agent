@@ -40,6 +40,51 @@ public class PatchProposalService {
         validatePatchScope(changedFiles, branchName, null);
     }
 
+    private static final List<String> EDITABLE_ROOTS = List.of("src/", "tests/", "test/", "docs/");
+
+    /** Read-only guard: never feed secrets / credentials / traversal paths to the model. */
+    public void validateReadPath(String path) {
+        if (path == null || path.isBlank()) {
+            throw new SecurityException("Missing file path");
+        }
+        String normalized = path.trim().replace('\\', '/');
+        if (normalized.startsWith("/") || normalized.contains("..")) {
+            throw new SecurityException("Illegal path: " + normalized);
+        }
+        String lower = normalized.toLowerCase();
+        for (String forbidden : List.of(".env", "secrets/", "id_rsa", ".pem", ".key", "application.properties", "application-prod")) {
+            if (lower.contains(forbidden)) {
+                throw new SecurityException("Path is not readable by the agent: " + normalized);
+            }
+        }
+    }
+
+    /**
+     * Validates a repository-relative path proposed by the model for editing. Only source, test and
+     * documentation trees are editable; build files, workflows, secrets and configuration are not.
+     */
+    public void validateEditPath(String repository, String path) {
+        if (repository == null || repository.isBlank()) {
+            throw new SecurityException("Edit is missing a repository name");
+        }
+        if (path == null || path.isBlank()) {
+            throw new SecurityException("Edit is missing a file path");
+        }
+        String normalized = path.trim().replace('\\', '/');
+        if (normalized.startsWith("/") || normalized.contains("..") || normalized.contains("//")) {
+            throw new SecurityException("Illegal path in edit: " + normalized);
+        }
+        String lower = normalized.toLowerCase();
+        for (String forbidden : FORBIDDEN_PATH_FRAGMENTS) {
+            if (lower.contains(forbidden)) {
+                throw new SecurityException("Path touches restricted config or secret location: " + normalized);
+            }
+        }
+        if (EDITABLE_ROOTS.stream().noneMatch(normalized::startsWith)) {
+            throw new SecurityException("Only files under src/, tests/ or docs/ may be edited: " + normalized);
+        }
+    }
+
     public void validatePatchScope(List<String> changedFiles, String branchName, String repositoryName) {
         if (branchName == null || branchName.isBlank()
                 || "main".equalsIgnoreCase(branchName.trim())
@@ -49,6 +94,7 @@ public class PatchProposalService {
         if (changedFiles == null || changedFiles.isEmpty()) {
             throw new IllegalArgumentException("changedFiles cannot be empty");
         }
+        String[] allowedScopedRoots = {"src/", "tests/", "test/", "docs/"};
         for (String rawPath : changedFiles) {
             if (rawPath == null || rawPath.isBlank()) {
                 throw new SecurityException("Blank file path in patch");
@@ -63,9 +109,13 @@ public class PatchProposalService {
                 }
             }
             String scopedPath = normalized;
-            if (repositoryName != null && !repositoryName.isBlank()
-                    && (normalized.startsWith("src/") || normalized.startsWith("docs/"))) {
-                scopedPath = repositoryName.trim() + "/" + normalized;
+            if (repositoryName != null && !repositoryName.isBlank()) {
+                for (String rootPrefix : allowedScopedRoots) {
+                    if (normalized.startsWith(rootPrefix)) {
+                        scopedPath = repositoryName.trim() + "/src/" + normalized.substring(rootPrefix.length());
+                        break;
+                    }
+                }
             }
             boolean inAllowedScope = ALLOWED_REPO_PREFIXES.stream().anyMatch(scopedPath::startsWith);
             if (!inAllowedScope) {
@@ -103,6 +153,7 @@ public class PatchProposalService {
 
         TicketAiPatch patch = new TicketAiPatch();
         patch.setAiRunId(aiRunId);
+        patch.setRepositoryName(repositoryName);
         patch.setBranchName(branchName.trim());
         patch.setBaseCommitSha(baseCommitSha);
         patch.setCommitSha(commitSha);
@@ -112,6 +163,40 @@ public class PatchProposalService {
         patch.setPatchChecksum(sha256Hex(diffContent));
         patch.setPullRequestUrl(pullRequestUrl);
         patch.setPullRequestStatus(pullRequestUrl != null && !pullRequestUrl.isBlank() ? "OPEN" : "PROPOSED_LOCAL");
+        patch.setScopeValidated(true);
+        return patchRepository.save(patch);
+    }
+
+    public TicketAiPatch recordRepositoryPatch(
+            Long aiRunId,
+            String repositoryName,
+            String branchName,
+            String baseCommitSha,
+            String commitSha,
+            String diffContent,
+            List<String> changedFiles,
+            String explanation,
+            Integer pullRequestNumber,
+            String pullRequestUrl,
+            String pullRequestStatus) {
+        validatePatchScope(changedFiles, branchName, repositoryName);
+        String effectiveDiff = (diffContent == null || diffContent.isBlank()) ? "(empty diff)" : diffContent;
+        TicketAiPatch patch = new TicketAiPatch();
+        patch.setAiRunId(aiRunId);
+        patch.setRepositoryName(repositoryName);
+        patch.setBranchName(branchName.trim());
+        patch.setBaseCommitSha(baseCommitSha);
+        patch.setCommitSha(commitSha);
+        patch.setDiffContent(effectiveDiff);
+        patch.setChangedFilesJson(writeJson(changedFiles));
+        patch.setExplanation(explanation);
+        patch.setPatchChecksum(sha256Hex(effectiveDiff));
+        patch.setPullRequestNumber(pullRequestNumber);
+        patch.setPullRequestUrl(pullRequestUrl);
+        patch.setPullRequestStatus(pullRequestStatus != null ? pullRequestStatus
+                : (pullRequestUrl != null && !pullRequestUrl.isBlank() ? "OPEN" : "BRANCH_PUSHED"));
+        patch.setMergeStatus("AWAITING_ADMIN_APPROVAL");
+        patch.setDeployStatus("PENDING_APPROVAL");
         patch.setScopeValidated(true);
         return patchRepository.save(patch);
     }

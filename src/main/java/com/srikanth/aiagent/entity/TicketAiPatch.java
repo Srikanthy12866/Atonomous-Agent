@@ -16,6 +16,24 @@ public class TicketAiPatch {
     @Column(name = "ai_run_id", nullable = false)
     private Long aiRunId;
 
+    @Column(name = "repository_name", length = 120)
+    private String repositoryName;
+
+    @Column(name = "pull_request_number")
+    private Integer pullRequestNumber;
+
+    @Column(name = "merge_commit_sha", length = 64)
+    private String mergeCommitSha;
+
+    @Column(name = "merge_status", length = 40)
+    private String mergeStatus;
+
+    @Column(name = "deploy_status", length = 40)
+    private String deployStatus;
+
+    @Column(name = "deploy_detail", columnDefinition = "TEXT")
+    private String deployDetail;
+
     @Column(name = "branch_name", length = 160)
     private String branchName;
 
@@ -55,6 +73,18 @@ public class TicketAiPatch {
     }
 
     public Long getId() { return id; }
+    public String getRepositoryName() { return repositoryName; }
+    public void setRepositoryName(String repositoryName) { this.repositoryName = repositoryName; }
+    public Integer getPullRequestNumber() { return pullRequestNumber; }
+    public void setPullRequestNumber(Integer pullRequestNumber) { this.pullRequestNumber = pullRequestNumber; }
+    public String getMergeCommitSha() { return mergeCommitSha; }
+    public void setMergeCommitSha(String mergeCommitSha) { this.mergeCommitSha = mergeCommitSha; }
+    public String getMergeStatus() { return mergeStatus; }
+    public void setMergeStatus(String mergeStatus) { this.mergeStatus = mergeStatus; }
+    public String getDeployStatus() { return deployStatus; }
+    public void setDeployStatus(String deployStatus) { this.deployStatus = deployStatus; }
+    public String getDeployDetail() { return deployDetail; }
+    public void setDeployDetail(String deployDetail) { this.deployDetail = deployDetail; }
     public void setId(Long id) { this.id = id; }
     public Long getAiRunId() { return aiRunId; }
     public void setAiRunId(Long aiRunId) { this.aiRunId = aiRunId; }

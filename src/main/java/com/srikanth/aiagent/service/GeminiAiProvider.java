@@ -69,6 +69,43 @@ public class GeminiAiProvider implements AiProvider {
         return apiKey != null && !apiKey.isBlank();
     }
 
+    /**
+     * Generic structured-JSON call using the same dynamic model discovery & 404 fallback.
+     */
+    public <T> T generateStructuredJson(String systemPrompt, String userPayload, Class<T> responseType) {
+        if (!isConfigured()) {
+            throw new IllegalStateException("AI_API_KEY is not configured for Gemini provider");
+        }
+        Map<String, Object> body = Map.of(
+                "systemInstruction", Map.of(
+                        "parts", List.of(Map.of("text", systemPrompt))
+                ),
+                "contents", List.of(
+                        Map.of(
+                                "role", "user",
+                                "parts", List.of(Map.of("text", userPayload))
+                        )
+                ),
+                "generationConfig", Map.of(
+                        "temperature", 0.1,
+                        "responseMimeType", "application/json"
+                )
+        );
+        try {
+            String raw = callGenerateContentWithFallback(body);
+            JsonNode root = objectMapper.readTree(raw);
+            String content = root.path("candidates").path(0).path("content").path("parts").path(0).path("text").asText();
+            String cleaned = stripCodeFences(content);
+            return objectMapper.readValue(cleaned, responseType);
+        } catch (RestClientResponseException ex) {
+            log.warn("Gemini API HTTP error {}: {}", ex.getStatusCode().value(), ex.getResponseBodyAsString());
+            throw new IllegalStateException("Gemini API HTTP " + ex.getStatusCode().value() + ": " + ex.getStatusText(), ex);
+        } catch (Exception ex) {
+            log.warn("Gemini structured JSON call failed: {}", ex.getMessage());
+            throw new IllegalStateException("Gemini API failed (" + ex.getClass().getSimpleName() + "): " + ex.getMessage(), ex);
+        }
+    }
+
     @Override
     public AiStructuredOutput analyze(AnalyzeTicketRequest request) {
         if (!isConfigured()) {

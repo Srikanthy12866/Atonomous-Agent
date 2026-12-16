@@ -84,6 +84,9 @@ public class TicketAiRun {
     @Column(name = "resolved_at")
     private Instant resolvedAt;
 
+    @Column(name = "admin_context", columnDefinition = "TEXT")
+    private String adminContext;
+
     @Column(name = "requested_by", length = 190)
     private String requestedBy;
 
@@ -115,6 +118,8 @@ public class TicketAiRun {
     }
 
     public Long getId() { return id; }
+    public String getAdminContext() { return adminContext; }
+    public void setAdminContext(String adminContext) { this.adminContext = adminContext; }
     public void setId(Long id) { this.id = id; }
     public Long getTicketId() { return ticketId; }
     public void setTicketId(Long ticketId) { this.ticketId = ticketId; }

@@ -30,8 +30,8 @@ public class BackendTicketClient {
             @Value("${app.services.internal-key:}") String internalServiceKey) {
         this.internalServiceKey = internalServiceKey;
         SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
-        factory.setConnectTimeout(5000);
-        factory.setReadTimeout(8000);
+        factory.setConnectTimeout(6000);
+        factory.setReadTimeout(12000);
         this.restClient = RestClient.builder()
                 .baseUrl(backendUrl.replaceAll("/+$", ""))
                 .requestFactory(factory)
@@ -41,6 +41,20 @@ public class BackendTicketClient {
     public Optional<Map<String, Object>> fetchTicketByCode(String ticketCode, String bearerToken) {
         if (ticketCode == null || ticketCode.isBlank()) {
             return Optional.empty();
+        }
+        if (internalServiceKey != null && !internalServiceKey.isBlank()) {
+            try {
+                Map<String, Object> body = restClient.get()
+                        .uri("/api/internal/tickets/code/{code}", ticketCode.trim())
+                        .header("X-Internal-Service-Key", internalServiceKey.trim())
+                        .retrieve()
+                        .body(new ParameterizedTypeReference<>() {});
+                if (body != null) {
+                    return Optional.of(body);
+                }
+            } catch (Exception ex) {
+                log.debug("Internal ticket lookup fallback for code={}: {}", ticketCode, ex.getMessage());
+            }
         }
         try {
             var spec = restClient.get().uri("/api/tickets/{code}", ticketCode.trim());
@@ -72,10 +86,25 @@ public class BackendTicketClient {
         if (ticketId == null || status == null || status.isBlank()) {
             return false;
         }
+        var payload = (resolvedVersion != null && !resolvedVersion.isBlank())
+                ? Map.of("status", status, "resolvedVersion", resolvedVersion)
+                : Map.of("status", status);
+
+        if (internalServiceKey != null && !internalServiceKey.isBlank()) {
+            try {
+                restClient.patch()
+                        .uri("/api/internal/tickets/{id}/status", ticketId)
+                        .header("X-Internal-Service-Key", internalServiceKey.trim())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(payload)
+                        .retrieve()
+                        .toBodilessEntity();
+                return true;
+            } catch (Exception ex) {
+                log.debug("Internal ticket status update fallback for id={}: {}", ticketId, ex.getMessage());
+            }
+        }
         try {
-            var payload = (resolvedVersion != null && !resolvedVersion.isBlank())
-                    ? Map.of("status", status, "resolvedVersion", resolvedVersion)
-                    : Map.of("status", status);
             var spec = restClient.patch()
                     .uri("/api/tickets/{id}/status", ticketId)
                     .contentType(MediaType.APPLICATION_JSON)
@@ -92,8 +121,9 @@ public class BackendTicketClient {
     private <S extends RestClient.RequestHeadersSpec<?>> void applyAuth(S spec, String bearerToken) {
         if (bearerToken != null && !bearerToken.isBlank()) {
             spec.header("Authorization", bearerToken.startsWith("Bearer ") ? bearerToken : "Bearer " + bearerToken);
-        } else if (internalServiceKey != null && !internalServiceKey.isBlank()) {
-            spec.header("X-Internal-Service-Key", internalServiceKey);
+        }
+        if (internalServiceKey != null && !internalServiceKey.isBlank()) {
+            spec.header("X-Internal-Service-Key", internalServiceKey.trim());
         }
     }
 }
